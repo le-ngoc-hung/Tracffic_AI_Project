@@ -299,13 +299,14 @@ class TrafficAnalyticsEngine:
         dy = y_now - y_old
         total_disp = float(np.hypot(dx, dy))
 
-        # Phải đang chuyển động thực sự (quãng đường >= 18px và vận tốc >= 6.0 km/h nếu đã có vận tốc)
-        if total_disp < 18.0 or (cur_speed > 0 and cur_speed < 6.0):
+        # Phải đang chuyển động thực sự (quãng đường >= 22px và vận tốc >= 6.5 km/h nếu đã có vận tốc)
+        if total_disp < 22.0 or (cur_speed > 0 and cur_speed < 6.5):
             self.wrong_way_streaks[track_id] = max(0, self.wrong_way_streaks.get(track_id, 0) - 1)
             return False
 
-        # Phải di chuyển dọc theo trục đường (|dy| >= 14px và không đi ngang qua đường)
-        if abs(dy) < 14.0 or abs(dy) < abs(dx) * 0.60:
+        # Phải di chuyển chủ đạo dọc theo trục đường (|dy| >= 20px và |dy| >= |dx| * 1.10)
+        # Loại trừ hoàn toàn xe cắt ngang ngã tư, xe chuyển hướng hoặc tạt đầu
+        if abs(dy) < 20.0 or abs(dy) < abs(dx) * 1.10:
             self.wrong_way_streaks[track_id] = max(0, self.wrong_way_streaks.get(track_id, 0) - 1)
             return False
 
@@ -315,30 +316,31 @@ class TrafficAnalyticsEngine:
 
         is_wrong = False
         if mode == "DOWN":
-            # Một chiều đi xuống (về phía camera, dy > 0): xe đi lên (dy < -14) là ngược chiều
-            is_wrong = (dy < -14.0)
+            # Một chiều đi xuống (về phía camera, dy > 0): xe đi lên (dy < -18) là ngược chiều
+            is_wrong = (dy < -18.0)
         elif mode == "UP":
-            # Một chiều đi lên (xa camera, dy < 0): xe đi xuống (dy > 14) là ngược chiều
-            is_wrong = (dy > 14.0)
+            # Một chiều đi lên (xa camera, dy < 0): xe đi xuống (dy > 18) là ngược chiều
+            is_wrong = (dy > 18.0)
         elif mode == "URBAN_2WAY":
             # Đô thị 2 làn: Phải Lên (dy < 0) / Trái Xuống (dy > 0)
-            if delta_x > margin:
+            # Chỉ xét trong phạm vi lòng đường xe chạy (loại trừ vỉa hè / ngõ ngách bên rìa)
+            if margin < delta_x < 420.0 and x_now < 680.0:
                 # Ở làn bên PHẢI: Được đi LÊN (dy < 0). Đi XUỐNG là ngược chiều
-                is_wrong = (dy > 16.0)
-            elif delta_x < -margin:
+                is_wrong = (dy > 18.0)
+            elif -350.0 < delta_x < -margin and x_now > 25.0:
                 # Ở làn bên TRÁI: Được đi XUỐNG (dy > 0). Đi LÊN là ngược chiều
-                is_wrong = (dy < -16.0)
+                is_wrong = (dy < -18.0)
             else:
-                # Trong dải đệm ranh giới vạch: không bắt lỗi ngược chiều
+                # Trong dải đệm ranh giới vạch hoặc ngoài lòng đường: không bắt lỗi ngược chiều
                 is_wrong = False
         elif mode == "HIGHWAY_2WAY":
             # Cao tốc: Trái Lên (dy < 0) / Phải Xuống (dy > 0)
-            if delta_x < -margin:
+            if delta_x < -margin and x_now > 25.0:
                 # Ở làn bên TRÁI: Được đi LÊN. Đi XUỐNG là ngược chiều
-                is_wrong = (dy > 16.0)
-            elif delta_x > margin:
+                is_wrong = (dy > 18.0)
+            elif margin < delta_x < 450.0 and x_now < 780.0:
                 # Ở làn bên PHẢI: Được đi XUỐNG. Đi LÊN là ngược chiều
-                is_wrong = (dy < -16.0)
+                is_wrong = (dy < -18.0)
             else:
                 is_wrong = False
 
