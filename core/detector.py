@@ -74,9 +74,18 @@ class UnifiedTrafficDetector:
         except ImportError:
             pass
 
+        import torch
+        is_cuda = torch.cuda.is_available()
+
         for ext in (".engine", ".onnx"):
-            if ext == ".onnx" and not has_onnx:
+            if ext == ".engine" and not is_cuda:
                 continue
+            if ext == ".onnx":
+                if not has_onnx:
+                    continue
+                # On CPU without CUDA, yolov8n.pt with PyTorch runs ~30x faster than yolov8n.onnx
+                if not is_cuda and "yolov8n" in stem.lower():
+                    continue
             candidate = f"{stem}{ext}"
             if os.path.exists(candidate):
                 return candidate

@@ -701,6 +701,32 @@ class TrafficAnalyticsEngine:
         self.last_enriched_vehicles = enriched_list
         return enriched_list
 
+    def extrapolate_skipped_frame(self) -> None:
+        """
+        Nội suy mượt mà vị trí bounding box của các phương tiện trên các khung hình
+        không chạy AI hoặc đang chờ AI nền, giúp loại bỏ hoàn toàn hiện tượng giật/đứng hình hộp xe.
+        """
+        for v in self.last_enriched_vehicles:
+            hist = self.track_history.get(v.track_id)
+            if hist and len(hist) >= 2:
+                dx_step = hist[-1][1] - hist[-2][1]
+                dy_step = hist[-1][2] - hist[-2][2]
+                df_step = max(1, hist[-1][0] - hist[-2][0])
+                dx = int(round(dx_step / df_step))
+                dy = int(round(dy_step / df_step))
+                dx = max(-25, min(25, dx))
+                dy = max(-25, min(25, dy))
+                v.x1 += dx
+                v.x2 += dx
+                v.y1 += dy
+                v.y2 += dy
+                v.cx += dx
+                v.cy += dy
+                if v.trail:
+                    v.trail.append((v.cx, v.cy))
+                    if len(v.trail) > 24:
+                        v.trail.pop(0)
+
 
 def auto_detect_road_profile(video_source: str, max_frames: int = 45) -> Dict[str, Any]:
     """

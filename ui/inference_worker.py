@@ -28,7 +28,7 @@ class VideoInferenceWorker(QThread):
     stream_error = pyqtSignal(str)
     status_message = pyqtSignal(str)
 
-    SKIP_FRAMES = 2
+    SKIP_FRAMES = 1
 
     def __init__(
         self,
@@ -151,6 +151,8 @@ class VideoInferenceWorker(QThread):
                     vehicles = self.detector.detect_and_track_vehicles(canvas_frame)
                     self.engine.process_detections(vehicles, raw_frame, canvas_frame, frame_time_sec=frame_ts)
                     new_viols = list(self.engine.new_violations)
+                else:
+                    self.engine.extrapolate_skipped_frame()
 
                 now = time.monotonic()
                 if now - self._last_health_check >= 60.0:
@@ -174,12 +176,12 @@ class VideoInferenceWorker(QThread):
                     "is_live": self.stream.is_live,
                 }
                 self.frame_ready.emit(annotated, canvas_frame, telemetry, new_viols)
-                time.sleep(0.012)
+                time.sleep(0.008)
 
             except Exception as e:
                 logger.exception(f"Lỗi trong luồng xử lý AI: {e}")
                 self.stream_error.emit(f"Lỗi xử lý khung hình: {e}")
-                time.sleep(0.2)
+                time.sleep(0.1)
 
         if self.stream is not None:
             self.stream.close()
