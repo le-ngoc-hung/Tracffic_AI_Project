@@ -1,6 +1,10 @@
 import os
+
+# Ensure Ultralytics writes cache/settings locally instead of Roaming AppData
+os.environ.setdefault("YOLO_CONFIG_DIR", os.path.abspath("models"))
+
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 from ultralytics import YOLO
 
@@ -61,9 +65,18 @@ class UnifiedTrafficDetector:
 
     @staticmethod
     def _resolve_accelerated_model(pt_path: str) -> str:
-        """Auto-selects TensorRT (.engine) or ONNX (.onnx) beside .pt when available."""
+        """Auto-selects TensorRT (.engine) or ONNX (.onnx) beside .pt when available and runtime is installed."""
         stem, _ = os.path.splitext(pt_path)
+        has_onnx = False
+        try:
+            import onnxruntime
+            has_onnx = True
+        except ImportError:
+            pass
+
         for ext in (".engine", ".onnx"):
+            if ext == ".onnx" and not has_onnx:
+                continue
             candidate = f"{stem}{ext}"
             if os.path.exists(candidate):
                 return candidate
@@ -93,19 +106,55 @@ class UnifiedTrafficDetector:
                 for tracker in self.base_model.predictor.trackers:
                     tracker.reset()
 
-    def detect_signs(self, frame: np.ndarray, conf: float = 0.18) -> List[DetectedSign]:
-        """Scans frame for Vietnamese traffic signs."""
+    def detect_signs(
+        self, frame: np.ndarray, conf: float = 0.18, raw_frame: Optional[np.ndarray] = None
+    ) -> List[DetectedSign]:
+        """Scans frame for Vietnamese traffic signs with supplemental high-res patch scan for sidewalk signs."""
         results = self.sign_model.predict(frame, conf=conf, verbose=False)
         signs: List[DetectedSign] = []
-        if not results:
-            return signs
+        if results:
+            for box in results[0].boxes:
+                cls_idx = int(box.cls[0])
+                sign_code = str(results[0].names[cls_idx])
+                sx1, sy1, sx2, sy2 = map(int, box.xyxy[0])
+                s_conf = float(box.conf[0])
+                signs.append(DetectedSign(sx1, sy1, sx2, sy2, sign_code, s_conf))
 
-        for box in results[0].boxes:
-            cls_idx = int(box.cls[0])
-            sign_code = str(results[0].names[cls_idx])
-            sx1, sy1, sx2, sy2 = map(int, box.xyxy[0])
-            s_conf = float(box.conf[0])
-            signs.append(DetectedSign(sx1, sy1, sx2, sy2, sign_code, s_conf))
+        # Supplemental scan on high-resolution sidewalk regions (bottom-right / side quadrant)
+        # to ensure small roadside signs (like P.123a / P.103c / P.106a) are never lost during downscaling
+        src_for_patch = raw_frame if raw_frame is not None else frame
+        if src_for_patch is not None and src_for_patch.shape[0] >= 360 and src_for_patch.shape[1] >= 480:
+            sh, sw = src_for_patch.shape[:2]
+            ch, cw = frame.shape[:2]
+            # Scan sidewalk pole zone (y: 25% - 95%, x: 60% - 100%)
+            y_start, y_end = int(sh * 0.25), int(sh * 0.95)
+            x_start, x_end = int(sw * 0.60), sw
+            patch = src_for_patch[y_start:y_end, x_start:x_end]
+            patch_res = self.sign_model.predict(patch, conf=max(0.12, conf * 0.7), verbose=False)
+            if patch_res:
+                for pbox in patch_res[0].boxes:
+                    p_cls = int(pbox.cls[0])
+                    p_code = str(patch_res[0].names[p_cls])
+                    p_conf = float(pbox.conf[0])
+                    px1, py1, px2, py2 = map(int, pbox.xyxy[0])
+                    # Map to canvas coordinates
+                    raw_x1 = x_start + px1
+                    raw_y1 = y_start + py1
+                    raw_x2 = x_start + px2
+                    raw_y2 = y_start + py2
+                    cx1 = int(raw_x1 * cw / sw)
+                    cy1 = int(raw_y1 * ch / sh)
+                    cx2 = int(raw_x2 * cw / sw)
+                    cy2 = int(raw_y2 * ch / sh)
+
+                    # Deduplicate with canvas detections
+                    is_dup = any(
+                        compute_iou((cx1, cy1, cx2, cy2), (s.x1, s.y1, s.x2, s.y2)) > 0.35
+                        for s in signs
+                    )
+                    if not is_dup:
+                        signs.append(DetectedSign(cx1, cy1, cx2, cy2, p_code, p_conf))
+
         return signs
 
     def detect_and_track_vehicles(self, frame: np.ndarray) -> List[DetectedVehicle]:

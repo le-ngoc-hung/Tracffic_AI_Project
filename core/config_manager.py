@@ -51,6 +51,7 @@ class CameraConfig:
     enable_speed_rule: bool = True
     enable_wrong_way_rule: bool = True
     enable_illegal_parking_rule: bool = False
+    enable_no_left_turn_rule: bool = True
 
     def validate(self, canvas_w: int = 854, canvas_h: int = 480) -> Tuple[bool, str]:
         """Validates ROI polygon, counting line, and numeric thresholds."""
@@ -101,6 +102,7 @@ DEFAULT_CAMERA_CONFIGS: Dict[str, CameraConfig] = {
         enable_no_truck_rule=False,
         enable_speed_rule=True,
         enable_wrong_way_rule=True,
+        enable_no_left_turn_rule=False,
     ),
     "2": CameraConfig(
         cam_key="2",
@@ -122,6 +124,7 @@ DEFAULT_CAMERA_CONFIGS: Dict[str, CameraConfig] = {
         enable_no_truck_rule=False,
         enable_speed_rule=True,
         enable_wrong_way_rule=True,
+        enable_no_left_turn_rule=False,
     ),
     "3": CameraConfig(
         cam_key="3",
@@ -143,6 +146,7 @@ DEFAULT_CAMERA_CONFIGS: Dict[str, CameraConfig] = {
         enable_no_truck_rule=True,
         enable_speed_rule=True,
         enable_wrong_way_rule=True,
+        enable_no_left_turn_rule=True,
     ),
     "4": CameraConfig(
         cam_key="4",
@@ -165,6 +169,7 @@ DEFAULT_CAMERA_CONFIGS: Dict[str, CameraConfig] = {
         enable_speed_rule=True,
         enable_wrong_way_rule=True,
         enable_illegal_parking_rule=False,
+        enable_no_left_turn_rule=False,
     ),
     "5": CameraConfig(
         cam_key="5",
@@ -188,6 +193,7 @@ DEFAULT_CAMERA_CONFIGS: Dict[str, CameraConfig] = {
         enable_speed_rule=True,
         enable_wrong_way_rule=True,
         enable_illegal_parking_rule=True,
+        enable_no_left_turn_rule=True,
     ),
 }
 

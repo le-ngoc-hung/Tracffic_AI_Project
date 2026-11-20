@@ -143,7 +143,7 @@ class VideoInferenceWorker(QThread):
                 canvas_frame = cv2.resize(raw_frame, (854, 480))
 
                 if self.engine.frame_idx % 20 == 0 or self.engine.frame_idx == 1:
-                    signs = self.detector.detect_signs(canvas_frame, conf=0.18)
+                    signs = self.detector.detect_signs(canvas_frame, conf=0.18, raw_frame=raw_frame)
                     self.engine.update_signs(signs)
 
                 new_viols: List = []

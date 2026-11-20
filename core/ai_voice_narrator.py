@@ -55,6 +55,8 @@ VEHICLE_VI_MAP: Dict[str, str] = {
 }
 
 VIOLATION_VI_RULES: Tuple[Tuple[str, str], ...] = (
+    ("P.123", "vi phạm rẽ trái tại nơi có biển cấm rẽ"),
+    ("Cam re trai", "vi phạm rẽ trái tại nơi có biển cấm rẽ"),
     ("P.106a", "đi vào đường cấm xe tải P.106a"),
     ("Cam xe tai", "đi vào đường cấm xe tải"),
     ("P.102", "đi vào đường cấm P.102"),
@@ -79,6 +81,8 @@ VEHICLE_EN_MAP: Dict[str, str] = {
 }
 
 VIOLATION_EN_RULES: Tuple[Tuple[str, str], ...] = (
+    ("P.123", "made an illegal left turn at no-left-turn sign"),
+    ("Cam re trai", "made an illegal left turn"),
     ("P.106a", "entered no-truck zone P.106a"),
     ("Cam xe tai", "entered no-truck zone"),
     ("P.102", "entered restricted road P.102"),

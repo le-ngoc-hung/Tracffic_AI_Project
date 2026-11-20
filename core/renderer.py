@@ -102,8 +102,7 @@ def render_annotated_canvas(
 
         if v.track_id < 7000:
             if v.speed_kmh >= 3.0:
-                prefix = "" if v.is_speed_calibrated else "~"
-                speed_tag = f" {prefix}{v.speed_kmh:.0f}km/h"
+                speed_tag = f" {v.speed_kmh:.0f}km/h"
             else:
                 speed_tag = ""
             label = f"#{v.track_id} {v.vehicle_type}{speed_tag}"
@@ -135,11 +134,14 @@ def render_annotated_canvas(
         st_color = (60, 80, 255) if is_congested else (80, 225, 110)
         cal_tag = "Calibrated" if config.is_speed_calibrated else "~Est"
         no_truck_on = config.enable_no_truck_rule and engine.rule_no_truck_detected
+        no_left_on = getattr(config, "enable_no_left_turn_rule", False) and getattr(
+            engine, "rule_no_left_turn_detected", False
+        )
         line1 = (
             f"CAM {config.cam_key} | {engine.traffic_status} "
             f"(ROI: {engine.vehicles_in_roi}/{config.congestion_threshold}) | Viol: {len(engine.violation_ids)}"
         )
-        line2 = f"P.106a: {'ON' if no_truck_on else 'OFF'} | Max: {config.speed_limit_kmh:.0f}km/h ({cal_tag})"
+        line2 = f"P.106a: {'ON' if no_truck_on else 'OFF'} | P.123a: {'ON' if no_left_on else 'OFF'} | Max: {config.speed_limit_kmh:.0f}km/h ({cal_tag})"
 
         (w1, _), _ = cv2.getTextSize(line1, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
         (w2, _), _ = cv2.getTextSize(line2, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)

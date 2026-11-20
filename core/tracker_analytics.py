@@ -1,7 +1,8 @@
 from collections import deque
 from dataclasses import dataclass, field
 import json
-from typing import Deque, Dict, List, Optional, Set, Tuple
+import os
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 import cv2
 import numpy as np
 
@@ -108,12 +109,14 @@ class TrafficAnalyticsEngine:
         self.overspeed_streaks: Dict[int, int] = {}
         self.wrong_way_streaks: Dict[int, int] = {}
         self.no_truck_streaks: Dict[int, int] = {}
+        self.left_turn_streaks: Dict[int, int] = {}
         self.stationary_streaks: Dict[int, int] = {}
 
         # Sign multi-frame confirmation
         self.sign_confirm_count: int = 0
         self.max_sign_conf: float = 0.0
         self.rule_no_truck_detected: bool = False
+        self.rule_no_left_turn_detected: bool = False
         self.active_signs: List[DetectedSign] = []
 
         # Ring buffers for Before/During/After timeline & short MP4 evidence clips
@@ -128,14 +131,25 @@ class TrafficAnalyticsEngine:
         self.new_violations: List[ViolationRecord] = []
 
     def update_signs(self, signs: List[DetectedSign]) -> None:
-        """Requires multi-frame or above-threshold sign detection to confirm P.106a rule."""
+        """Requires multi-frame or above-threshold sign detection to confirm P.106a and P.123a rules."""
         for s in signs:
-            if ("106" in s.sign_code or "P.106a" in s.sign_code) and s.conf >= 0.18:
+            code = s.sign_code.upper()
+            if ("106" in code or "P.106A" in code) and s.conf >= 0.18:
                 self.sign_confirm_count += 1
                 self.max_sign_conf = max(self.max_sign_conf, s.conf)
-                self.active_signs = [s]
+                if s not in self.active_signs:
+                    self.active_signs.append(s)
                 if self.sign_confirm_count >= 1 or s.conf >= self.config.min_sign_conf:
                     self.rule_no_truck_detected = True
+
+            # Support all Vietnamese No-Left-Turn codes (P.123a, P.103c, P.124c, P.137)
+            if (
+                any(k in code for k in ("123A", "123", "103C", "124C", "137", "P.123", "P.103C"))
+                and s.conf >= 0.15
+            ):
+                if s not in self.active_signs:
+                    self.active_signs.append(s)
+                self.rule_no_left_turn_detected = True
 
     def _estimate_speed_kmh(
         self, track_id: int, history: Deque[Tuple[int, int, int, int, float, float]]
@@ -143,31 +157,52 @@ class TrafficAnalyticsEngine:
         """
         Computes vehicle speed in km/h using real frame timestamps (supports variable FPS RTSP).
         Uses Homography projection to road meters when calibrated; otherwise uses
-        perspective-compensated pixel approximation and returns is_calibrated=False.
+        perspective-compensated pixel approximation.
         """
         if len(history) < 2:
             return 0.0, self.config.is_speed_calibrated
 
-        p_old = history[0]
         p_now = history[-1]
+        t_now = float(p_now[5]) if len(p_now) > 5 else (int(p_now[0]) / max(self.fps, 1.0))
+
+        # Look back for an observation point with stable temporal baseline (0.30s - 0.70s)
+        p_old = None
+        for i in range(len(history) - 2, -1, -1):
+            cand = history[i]
+            t_cand = float(cand[5]) if len(cand) > 5 else (int(cand[0]) / max(self.fps, 1.0))
+            if (t_now - t_cand) >= 0.30:
+                p_old = cand
+                break
+
+        if p_old is None:
+            # Fall back to oldest available point if baseline is at least 0.18s
+            cand = history[0]
+            t_cand = float(cand[5]) if len(cand) > 5 else (int(cand[0]) / max(self.fps, 1.0))
+            if (t_now - t_cand) >= 0.18:
+                p_old = cand
+            else:
+                # Still warming up history - return previous smoothed speed
+                return self.smoothed_speeds.get(track_id, 0.0), self.config.is_speed_calibrated
+
         f_old, x_old, y_old, by_old = int(p_old[0]), int(p_old[1]), int(p_old[2]), int(p_old[3])
         f_now, x_now, y_now, by_now = int(p_now[0]), int(p_now[1]), int(p_now[2]), int(p_now[3])
         t_old = float(p_old[5]) if len(p_old) > 5 else (f_old / max(self.fps, 1.0))
-        t_now = float(p_now[5]) if len(p_now) > 5 else (f_now / max(self.fps, 1.0))
         df = f_now - f_old
         if df <= 0:
             return self.smoothed_speeds.get(track_id, 0.0), self.config.is_speed_calibrated
 
+        dt = max(t_now - t_old, df / self.fps)
+        if dt < 0.06:
+            return self.smoothed_speeds.get(track_id, 0.0), self.config.is_speed_calibrated
+
         pixel_move = float(np.hypot(x_now - x_old, by_now - by_old))
-        if pixel_move / max(df, 1) < 0.35:
+        if pixel_move / max(df, 1) < 0.28:
             # Stationary vehicle
             prev = self.smoothed_speeds.get(track_id, 0.0)
             smoothed = 0.5 * prev
             self.smoothed_speeds[track_id] = smoothed
             return smoothed, self.config.is_speed_calibrated
 
-        dt = t_now - t_old
-        elapsed_sec = dt if dt > 0.005 else (df / self.fps)
         meters = 0.0
         used_homography = False
 
@@ -183,15 +218,16 @@ class TrafficAnalyticsEngine:
         if not used_homography:
             dx = float(x_now - x_old)
             dy = float(by_now - by_old)
-            mean_y = max(120.0, min(460.0, (by_old + by_now) / 2.0))
-            perspective_factor = 1.0 + 1.35 * ((460.0 - mean_y) / 340.0)
-            pixel_dist = np.hypot(dx * 0.85, dy * perspective_factor)
+            mean_y = max(140.0, min(460.0, (by_old + by_now) / 2.0))
+            perspective_factor = 1.0 + 0.65 * ((460.0 - mean_y) / 320.0)
+            pixel_dist = np.hypot(dx * 0.75, dy * perspective_factor)
             meters = pixel_dist * self.config.meters_per_pixel
 
-        raw_kmh = (meters / max(elapsed_sec, 0.001)) * 3.6
-        raw_kmh = float(np.clip(raw_kmh, 0.0, 145.0))
+        raw_kmh = (meters / dt) * 3.6
+        raw_kmh = float(np.clip(raw_kmh, 0.0, 120.0))
         prev_speed = self.smoothed_speeds.get(track_id, raw_kmh)
-        smoothed = 0.65 * prev_speed + 0.35 * raw_kmh
+        # Smooth EMA (75% history, 25% instant) for jitter-free real-time readout
+        smoothed = 0.75 * prev_speed + 0.25 * raw_kmh
         self.smoothed_speeds[track_id] = smoothed
         return smoothed, (self.config.is_speed_calibrated and used_homography)
 
@@ -205,36 +241,106 @@ class TrafficAnalyticsEngine:
         t = (y - y1) / float(y2 - y1)
         return x1 + t * (x2 - x1)
 
+    def _get_divider_side_and_dist(self, x: float, y: float) -> Tuple[float, float]:
+        """
+        Calculates horizontal offset (dx) and perpendicular distance from (x, y)
+        to the directed lane divider line P1 -> P2.
+        Returns:
+            delta_x: x - line_x(y) (positive = right of line, negative = left of line)
+            perp_dist: signed perpendicular distance to line
+        """
+        div = self.config.divider_line
+        if len(div) < 2:
+            return (x - 427.0), (x - 427.0)
+        (x1, y1), (x2, y2) = div[0], div[1]
+        if y1 > y2:
+            (x1, y1), (x2, y2) = (x2, y2), (x1, y1)
+
+        line_len = float(np.hypot(x2 - x1, y2 - y1))
+        if line_len < 1.0:
+            return (x - float(x1)), (x - float(x1))
+
+        if abs(y2 - y1) < 1.0:
+            line_x = float(x1)
+        else:
+            t = (y - y1) / float(y2 - y1)
+            line_x = x1 + t * (x2 - x1)
+
+        delta_x = x - line_x
+        cross = (x2 - x1) * (y - y1) - (y2 - y1) * (x - x1)
+        perp_dist = cross / line_len
+        return delta_x, perp_dist
+
     def _check_wrong_way(
         self, track_id: int, history: Deque[Tuple[int, int, int, int, float, float]]
     ) -> bool:
-        if not self.config.enable_wrong_way_rule or len(history) < self.config.min_observation_frames:
+        """
+        Thuật toán chuẩn xác định phương tiện Đi Ngược Chiều / Lấn Làn (Wrong-Way Driving):
+        1. Yêu cầu chuyển động thực: Vận tốc >= 6.0 km/h, quãng đường dịch chuyển >= 18px.
+           Loại trừ 100% xe dừng chờ đèn đỏ, xe đỗ hoặc rung lắc bounding box.
+        2. Vector hướng di chuyển (dx, dy): Phải chủ yếu di chuyển dọc theo chiều đường,
+           loại trừ xe rẽ ngang qua đường hoặc sang đường.
+        3. Phân làn chính xác theo vạch phân làn có hướng với dải đệm an toàn (margin = 18px).
+        4. Kiểm tra đúng luật giao thông theo từng mode (UP, DOWN, URBAN_2WAY, HIGHWAY_2WAY, ANY).
+        5. Xác nhận qua chuỗi streak >= min_violation_frames liên tiếp.
+        """
+        if not self.config.enable_wrong_way_rule or len(history) < max(4, self.config.min_observation_frames):
             return False
 
-        x_old, y_old = int(history[0][1]), int(history[0][2])
-        x_now, y_now = int(history[-1][1]), int(history[-1][2])
+        mode = getattr(self.config, "direction_mode", "ANY")
+        if mode == "ANY":
+            return False
+
+        # 1. Kiểm tra vận tốc và quãng đường dịch chuyển
+        cur_speed = self.smoothed_speeds.get(track_id, 0.0)
+        x_old, y_old = float(history[0][1]), float(history[0][2])
+        x_now, y_now = float(history[-1][1]), float(history[-1][2])
+        dx = x_now - x_old
         dy = y_now - y_old
-        if abs(dy) < 14:
+        total_disp = float(np.hypot(dx, dy))
+
+        # Phải đang chuyển động thực sự (quãng đường >= 18px và vận tốc >= 6.0 km/h nếu đã có vận tốc)
+        if total_disp < 18.0 or (cur_speed > 0 and cur_speed < 6.0):
+            self.wrong_way_streaks[track_id] = max(0, self.wrong_way_streaks.get(track_id, 0) - 1)
             return False
 
-        mode = self.config.direction_mode
-        div_x = self._get_divider_x_at_y(y_now)
+        # Phải di chuyển dọc theo trục đường (|dy| >= 14px và không đi ngang qua đường)
+        if abs(dy) < 14.0 or abs(dy) < abs(dx) * 0.60:
+            self.wrong_way_streaks[track_id] = max(0, self.wrong_way_streaks.get(track_id, 0) - 1)
+            return False
+
+        # 2. Vị trí so với vạch phân làn (nếu là đường 2 chiều)
+        delta_x, _ = self._get_divider_side_and_dist(x_now, y_now)
+        margin = 18.0  # Dải đệm an toàn quanh vạch phân làn (pixel)
 
         is_wrong = False
         if mode == "DOWN":
-            is_wrong = dy < -14
+            # Một chiều đi xuống (về phía camera, dy > 0): xe đi lên (dy < -14) là ngược chiều
+            is_wrong = (dy < -14.0)
         elif mode == "UP":
-            is_wrong = dy > 14
-        elif mode == "HIGHWAY_2WAY":
-            if x_now < div_x:
-                is_wrong = dy > 14
-            else:
-                is_wrong = dy < -14
+            # Một chiều đi lên (xa camera, dy < 0): xe đi xuống (dy > 14) là ngược chiều
+            is_wrong = (dy > 14.0)
         elif mode == "URBAN_2WAY":
-            if x_now >= div_x:
-                is_wrong = dy > 15
-            elif x_now < div_x - 85 and y_now < 330:
-                is_wrong = dy < -16
+            # Đô thị 2 làn: Phải Lên (dy < 0) / Trái Xuống (dy > 0)
+            if delta_x > margin:
+                # Ở làn bên PHẢI: Được đi LÊN (dy < 0). Đi XUỐNG là ngược chiều
+                is_wrong = (dy > 16.0)
+            elif delta_x < -margin:
+                # Ở làn bên TRÁI: Được đi XUỐNG (dy > 0). Đi LÊN là ngược chiều
+                is_wrong = (dy < -16.0)
+            else:
+                # Trong dải đệm ranh giới vạch: không bắt lỗi ngược chiều
+                is_wrong = False
+        elif mode == "HIGHWAY_2WAY":
+            # Cao tốc: Trái Lên (dy < 0) / Phải Xuống (dy > 0)
+            if delta_x < -margin:
+                # Ở làn bên TRÁI: Được đi LÊN. Đi XUỐNG là ngược chiều
+                is_wrong = (dy > 16.0)
+            elif delta_x > margin:
+                # Ở làn bên PHẢI: Được đi XUỐNG. Đi LÊN là ngược chiều
+                is_wrong = (dy < -16.0)
+            else:
+                is_wrong = False
 
         if is_wrong:
             self.wrong_way_streaks[track_id] = self.wrong_way_streaks.get(track_id, 0) + 1
@@ -242,6 +348,53 @@ class TrafficAnalyticsEngine:
             self.wrong_way_streaks[track_id] = max(0, self.wrong_way_streaks.get(track_id, 0) - 1)
 
         return self.wrong_way_streaks.get(track_id, 0) >= self.config.min_violation_frames
+
+    def _check_turning_left(
+        self, track_id: int, history: Deque[Tuple[int, int, int, int, float, float]]
+    ) -> bool:
+        """
+        Detects genuine left turn maneuvers based on trajectory vector heading deflection:
+        Converts screen coords to Cartesian (Y up) so that any left turn (counter-clockwise)
+        has angle in [+35 deg, +140 deg], regardless of approach angle.
+        Distinguishes genuine left turns from vehicles travelling straight along diagonal or horizontal roads.
+        """
+        if len(history) < 8:
+            return False
+
+        hist_list = list(history)
+        n = len(hist_list)
+        p_start = (float(hist_list[0][1]), float(hist_list[0][2]))
+        p_mid1 = (float(hist_list[n // 3][1]), float(hist_list[n // 3][2]))
+        p_mid2 = (float(hist_list[(2 * n) // 3][1]), float(hist_list[(2 * n) // 3][2]))
+        p_end = (float(hist_list[-1][1]), float(hist_list[-1][2]))
+
+        v_in = (p_mid1[0] - p_start[0], p_mid1[1] - p_start[1])
+        v_out = (p_end[0] - p_mid2[0], p_end[1] - p_mid2[1])
+
+        len_in = float(np.hypot(v_in[0], v_in[1]))
+        len_out = float(np.hypot(v_out[0], v_out[1]))
+
+        # Must have significant displacement along both entry and exit segments
+        if len_in < 10.0 or len_out < 10.0:
+            return False
+
+        # Convert to standard Cartesian coordinates (Y points UP) for consistent vehicle-relative turning angle
+        u_in = (v_in[0], -v_in[1])
+        u_out = (v_out[0], -v_out[1])
+
+        # Heading angle deflection: counter-clockwise (left turn) is positive
+        cross = u_in[0] * u_out[1] - u_in[1] * u_out[0]
+        dot = u_in[0] * u_out[0] + u_in[1] * u_out[1]
+        angle_deg = float(np.degrees(np.arctan2(cross, dot)))
+
+        is_turning = (35.0 <= angle_deg <= 140.0)
+
+        if is_turning:
+            self.left_turn_streaks[track_id] = self.left_turn_streaks.get(track_id, 0) + 1
+        else:
+            self.left_turn_streaks[track_id] = max(0, self.left_turn_streaks.get(track_id, 0) - 1)
+
+        return self.left_turn_streaks.get(track_id, 0) >= 2
 
     def _cleanup_stale_tracks(self) -> None:
         """Removes tracks not seen for MAX_TRACK_AGE_FRAMES to bound memory usage."""
@@ -256,6 +409,7 @@ class TrafficAnalyticsEngine:
             self.overspeed_streaks.pop(tid, None)
             self.wrong_way_streaks.pop(tid, None)
             self.no_truck_streaks.pop(tid, None)
+            self.left_turn_streaks.pop(tid, None)
 
     def process_detections(
         self,
@@ -283,6 +437,10 @@ class TrafficAnalyticsEngine:
         active_speeds: List[float] = []
 
         no_truck_active = self.config.enable_no_truck_rule and self.rule_no_truck_detected
+        no_left_turn_active = (
+            getattr(self.config, "enable_no_left_turn_rule", False)
+            and self.rule_no_left_turn_detected
+        )
 
         for v in vehicles:
             tid = v.track_id
@@ -297,7 +455,7 @@ class TrafficAnalyticsEngine:
 
             if tid < 7000:
                 if tid not in self.track_history:
-                    self.track_history[tid] = deque(maxlen=10)
+                    self.track_history[tid] = deque(maxlen=24)
                 hist = self.track_history[tid]
 
                 prev_pt: Optional[Tuple[float, float]] = None
@@ -359,7 +517,15 @@ class TrafficAnalyticsEngine:
                             f"Truck conf={mean_veh_conf:.2f}; Sign P.106a conf={self.max_sign_conf:.2f} ({self.sign_confirm_count} lan)"
                         )
 
-                    # Rule B: Wrong-Way Driving - requires >= min_violation_frames consecutive wrong-way steps
+                    # Rule B: Forbidden Left Turn Sign (P.123a / P.137)
+                    elif in_roi and no_left_turn_active and self._check_turning_left(tid, hist):
+                        violation_reason = "Cam re trai (P.123a)"
+                        trigger_detail = (
+                            f"Quy dao re trai tai giao lo ({self.left_turn_streaks.get(tid, 0)} chu ky); "
+                            f"Sign P.123a/P.137; Veh conf={mean_veh_conf:.2f}"
+                        )
+
+                    # Rule C: Wrong-Way Driving - requires >= min_violation_frames consecutive wrong-way steps
                     elif in_roi and self._check_wrong_way(tid, hist):
                         violation_reason = "Di nguoc chieu / Lan lan"
                         dy_val = hist[-1][2] - hist[0][2]
@@ -368,7 +534,7 @@ class TrafficAnalyticsEngine:
                             f"trong che do {self.config.direction_mode}; Veh conf={mean_veh_conf:.2f}"
                         )
 
-                    # Rule C: Overspeeding - requires >= min_violation_frames consecutive overspeed steps
+                    # Rule D: Overspeeding - requires >= min_violation_frames consecutive overspeed steps
                     elif in_roi and self.config.enable_speed_rule and speed_kmh > self.config.speed_limit_kmh:
                         self.overspeed_streaks[tid] = self.overspeed_streaks.get(tid, 0) + 1
                         if self.overspeed_streaks[tid] >= self.config.min_violation_frames:
@@ -532,3 +698,117 @@ class TrafficAnalyticsEngine:
         self.avg_speed_kmh = float(np.mean(active_speeds)) if active_speeds else 0.0
         self.last_enriched_vehicles = enriched_list
         return enriched_list
+
+
+def auto_detect_road_profile(video_source: str, max_frames: int = 45) -> Dict[str, Any]:
+    """
+    Phân tích tự động luồng giao thông và xác định vạch phân làn / chiều di chuyển của đường:
+    1. Đọc và theo dõi phương tiện qua max_frames khung hình.
+    2. Phân tích vector vận tốc (dx, dy) và cụm tọa độ x của các luồng xe.
+    3. Trả về cấu hình tối ưu: direction_mode ("UP" | "DOWN" | "URBAN_2WAY" | "HIGHWAY_2WAY" | "ANY")
+       và divider_line tương ứng.
+    """
+    import cv2
+    from ultralytics import YOLO
+
+    cap = cv2.VideoCapture(video_source)
+    if not cap.isOpened():
+        return {
+            "direction_mode": "ANY",
+            "divider_line": [[427, 150], [427, 470]],
+            "confidence": 0.0,
+            "reason": "Không thể mở nguồn video",
+        }
+
+    model_path = "models/vehicle_model.pt" if os.path.exists("models/vehicle_model.pt") else "yolov8s.pt"
+    try:
+        model = YOLO(model_path)
+    except Exception as e:
+        cap.release()
+        return {
+            "direction_mode": "ANY",
+            "divider_line": [[427, 150], [427, 470]],
+            "confidence": 0.0,
+            "reason": f"Lỗi nạp model: {e}",
+        }
+
+    tracks: Dict[int, List[Tuple[float, float]]] = {}
+    f = 0
+    while f < max_frames:
+        ret, frame = cap.read()
+        if not ret or frame is None:
+            break
+        frame = cv2.resize(frame, (854, 480))
+        results = model.track(frame, persist=True, conf=0.35, verbose=False)
+        if results and results[0].boxes and results[0].boxes.id is not None:
+            ids = results[0].boxes.id.cpu().numpy().astype(int)
+            boxes = results[0].boxes.xyxy.cpu().numpy()
+            for tid, box in zip(ids, boxes):
+                cx = float((box[0] + box[2]) / 2.0)
+                cy = float((box[1] + box[3]) / 2.0)
+                if tid not in tracks:
+                    tracks[tid] = []
+                tracks[tid].append((cx, cy))
+        f += 1
+    cap.release()
+
+    up_xs: List[float] = []
+    down_xs: List[float] = []
+
+    for tid, pts in tracks.items():
+        if len(pts) >= 5:
+            dy = pts[-1][1] - pts[0][1]
+            dx = pts[-1][0] - pts[0][0]
+            mean_x = float(np.mean([p[0] for p in pts]))
+            if abs(dy) >= 12.0 and abs(dy) >= abs(dx) * 0.50:
+                if dy < -12.0:
+                    up_xs.append(mean_x)
+                elif dy > 12.0:
+                    down_xs.append(mean_x)
+
+    n_up = len(up_xs)
+    n_down = len(down_xs)
+    total = n_up + n_down
+
+    if total == 0:
+        return {
+            "direction_mode": "ANY",
+            "divider_line": [[427, 150], [427, 470]],
+            "confidence": 0.5,
+            "reason": "Không đủ phương tiện di chuyển trong mẫu để xác định",
+        }
+
+    if n_up >= total * 0.80:
+        return {
+            "direction_mode": "UP",
+            "divider_line": [[310, 160], [180, 470]],
+            "confidence": round(n_up / total, 2),
+            "reason": f"Phát hiện {n_up}/{total} ({n_up*100//total}%) phương tiện di chuyển theo chiều đi LÊN (Xa camera)",
+        }
+
+    if n_down >= total * 0.80:
+        return {
+            "direction_mode": "DOWN",
+            "divider_line": [[427, 150], [427, 470]],
+            "confidence": round(n_down / total, 2),
+            "reason": f"Phát hiện {n_down}/{total} ({n_down*100//total}%) phương tiện di chuyển theo chiều đi XUỐNG (Về phía camera)",
+        }
+
+    mean_up_x = float(np.mean(up_xs))
+    mean_down_x = float(np.mean(down_xs))
+    div_x = int(np.clip((mean_up_x + mean_down_x) / 2.0, 150, 700))
+
+    if mean_up_x > mean_down_x:
+        return {
+            "direction_mode": "URBAN_2WAY",
+            "divider_line": [[div_x, 150], [div_x, 470]],
+            "confidence": 0.85,
+            "reason": f"Đường đô thị 2 chiều (Làn trái xuống: x~{mean_down_x:.0f}, Làn phải lên: x~{mean_up_x:.0f})",
+        }
+    else:
+        return {
+            "direction_mode": "HIGHWAY_2WAY",
+            "divider_line": [[div_x, 150], [div_x, 470]],
+            "confidence": 0.85,
+            "reason": f"Đường cao tốc 2 chiều (Làn trái lên: x~{mean_up_x:.0f}, Làn phải xuống: x~{mean_down_x:.0f})",
+        }

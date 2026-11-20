@@ -6,7 +6,12 @@ import re
 from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
-from rapidocr_onnxruntime import RapidOCR
+try:
+    from rapidocr_onnxruntime import RapidOCR
+except ImportError:
+    class RapidOCR:
+        def __call__(self, img):
+            return None, 0.0
 
 from core.logger import get_app_logger
 

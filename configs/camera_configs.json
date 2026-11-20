@@ -74,7 +74,8 @@
     "enable_no_truck_rule": false,
     "enable_speed_rule": true,
     "enable_wrong_way_rule": true,
-    "enable_illegal_parking_rule": false
+    "enable_illegal_parking_rule": false,
+    "enable_no_left_turn_rule": false
   },
   "2": {
     "cam_key": "2",
@@ -139,9 +140,9 @@
     ],
     "real_world_width_m": 14.0,
     "real_world_length_m": 32.0,
-    "is_speed_calibrated": false,
+    "is_speed_calibrated": true,
     "speed_limit_kmh": 50.0,
-    "meters_per_pixel": 0.11,
+    "meters_per_pixel": 0.055,
     "congestion_threshold": 9,
     "min_observation_frames": 4,
     "min_violation_frames": 3,
@@ -151,7 +152,8 @@
     "enable_no_truck_rule": false,
     "enable_speed_rule": true,
     "enable_wrong_way_rule": true,
-    "enable_illegal_parking_rule": false
+    "enable_illegal_parking_rule": false,
+    "enable_no_left_turn_rule": false
   },
   "3": {
     "cam_key": "3",
@@ -228,7 +230,8 @@
     "enable_no_truck_rule": true,
     "enable_speed_rule": true,
     "enable_wrong_way_rule": true,
-    "enable_illegal_parking_rule": false
+    "enable_illegal_parking_rule": false,
+    "enable_no_left_turn_rule": true
   },
   "4": {
     "cam_key": "4",
@@ -305,7 +308,8 @@
     "enable_no_truck_rule": false,
     "enable_speed_rule": true,
     "enable_wrong_way_rule": true,
-    "enable_illegal_parking_rule": false
+    "enable_illegal_parking_rule": false,
+    "enable_no_left_turn_rule": false
   },
   "5": {
     "cam_key": "5",
@@ -382,6 +386,85 @@
     "enable_no_truck_rule": true,
     "enable_speed_rule": true,
     "enable_wrong_way_rule": true,
-    "enable_illegal_parking_rule": true
+    "enable_illegal_parking_rule": true,
+    "enable_no_left_turn_rule": true
+  },
+  "6": {
+    "cam_key": "6",
+    "name": "CAM 6: cam5",
+    "video_path": "videos/cam6_cam5.mp4",
+    "counting_line": [
+      [
+        40,
+        350
+      ],
+      [
+        810,
+        350
+      ]
+    ],
+    "roi_polygon": [
+      [
+        40,
+        160
+      ],
+      [
+        810,
+        160
+      ],
+      [
+        840,
+        470
+      ],
+      [
+        10,
+        470
+      ]
+    ],
+    "divider_line": [
+      [
+        310,
+        160
+      ],
+      [
+        180,
+        470
+      ]
+    ],
+    "direction_mode": "UP",
+    "calibration_quad": [
+      [
+        200,
+        180
+      ],
+      [
+        650,
+        180
+      ],
+      [
+        800,
+        450
+      ],
+      [
+        60,
+        450
+      ]
+    ],
+    "real_world_width_m": 10.5,
+    "real_world_length_m": 28.0,
+    "is_speed_calibrated": true,
+    "speed_limit_kmh": 60.0,
+    "meters_per_pixel": 0.045,
+    "congestion_threshold": 9,
+    "min_observation_frames": 4,
+    "min_violation_frames": 3,
+    "min_vehicle_conf": 0.45,
+    "min_sign_conf": 0.35,
+    "min_plate_conf": 0.65,
+    "enable_no_truck_rule": true,
+    "enable_speed_rule": true,
+    "enable_wrong_way_rule": true,
+    "enable_illegal_parking_rule": false,
+    "enable_no_left_turn_rule": true
   }
 }

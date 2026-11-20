@@ -321,6 +321,10 @@ class AddCameraDialog(QDialog):
         self.chk_rule_parking.setChecked(False)
         grid.addWidget(self.chk_rule_parking, 4, 2, 1, 2)
 
+        self.chk_rule_left_turn = QCheckBox("Bắt lỗi cấm rẽ trái (P.123a)")
+        self.chk_rule_left_turn.setChecked(True)
+        grid.addWidget(self.chk_rule_left_turn, 5, 0, 1, 4)
+
         layout.addWidget(cfg_group)
 
         # 3. Dialog Action Buttons
@@ -448,6 +452,7 @@ class AddCameraDialog(QDialog):
             enable_speed_rule=self.chk_rule_speed.isChecked(),
             enable_wrong_way_rule=self.chk_rule_wrong.isChecked(),
             enable_illegal_parking_rule=self.chk_rule_parking.isChecked(),
+            enable_no_left_turn_rule=self.chk_rule_left_turn.isChecked(),
         )
         self.accept()
 
@@ -1068,6 +1073,12 @@ class TrafficMonitoringWindow(QMainWindow):
         self.btn_draw_divider.clicked.connect(lambda: self._activate_draw_mode("DRAW_DIVIDER"))
         draw_bar.addWidget(self.btn_draw_divider)
 
+        self.btn_auto_lane = QPushButton("🪄 Tự Định Làn & Chiều")
+        self.btn_auto_lane.setToolTip("Tự động phân tích luồng di chuyển của phương tiện để định dạng chiều đường và vạch phân làn chuẩn xác")
+        self.btn_auto_lane.setStyleSheet("background-color: #1f3a2d; border-color: #2ea043; color: #56d364; font-weight: bold;")
+        self.btn_auto_lane.clicked.connect(self._auto_detect_lane_and_direction)
+        draw_bar.addWidget(self.btn_auto_lane)
+
         self.btn_reset_cfg = QPushButton("🔄 Mặc định Cam")
         self.btn_reset_cfg.setToolTip("Khôi phục Vạch đếm, ROI & luật mặc định của Camera đang chọn")
         self.btn_reset_cfg.clicked.connect(self._reset_current_cam_config)
@@ -1332,9 +1343,13 @@ class TrafficMonitoringWindow(QMainWindow):
         self.chk_illegal_parking.stateChanged.connect(self._on_rule_param_changed)
         rules_layout.addWidget(self.chk_illegal_parking, 3, 2, 1, 2)
 
+        self.chk_no_left_turn = QCheckBox("Bắt cấm rẽ trái (P.123a)")
+        self.chk_no_left_turn.stateChanged.connect(self._on_rule_param_changed)
+        rules_layout.addWidget(self.chk_no_left_turn, 4, 0, 1, 2)
+
         self.chk_calibrated = QCheckBox("Đã hiệu chuẩn Homography (m)")
         self.chk_calibrated.stateChanged.connect(self._on_rule_param_changed)
-        rules_layout.addWidget(self.chk_calibrated, 4, 0, 1, 4)
+        rules_layout.addWidget(self.chk_calibrated, 4, 2, 1, 2)
 
         tab_rules_layout.addLayout(rules_layout)
 
@@ -1475,6 +1490,7 @@ class TrafficMonitoringWindow(QMainWindow):
         self.chk_speed.setChecked(cfg.enable_speed_rule)
         self.chk_wrong_way.setChecked(cfg.enable_wrong_way_rule)
         self.chk_illegal_parking.setChecked(getattr(cfg, "enable_illegal_parking_rule", False))
+        self.chk_no_left_turn.setChecked(getattr(cfg, "enable_no_left_turn_rule", True))
         self.chk_calibrated.setChecked(cfg.is_speed_calibrated)
         self._updating_ui = False
 
@@ -1489,6 +1505,7 @@ class TrafficMonitoringWindow(QMainWindow):
         cfg.enable_speed_rule = self.chk_speed.isChecked()
         cfg.enable_wrong_way_rule = self.chk_wrong_way.isChecked()
         cfg.enable_illegal_parking_rule = self.chk_illegal_parking.isChecked()
+        cfg.enable_no_left_turn_rule = self.chk_no_left_turn.isChecked()
         cfg.is_speed_calibrated = self.chk_calibrated.isChecked()
 
         ok, msg = cfg.validate()
@@ -1557,6 +1574,45 @@ class TrafficMonitoringWindow(QMainWindow):
         self.btn_draw_roi.setChecked(False)
         self.btn_draw_divider.setChecked(False)
         self.status_banner.setText(f"✅ {msg} (Đã kiểm tra hợp lệ & lưu vào configs/camera_configs.json)")
+
+    def _auto_detect_lane_and_direction(self) -> None:
+        cfg = self.config_mgr.get_config(self.current_cam_key)
+        video_src = cfg.video_path
+        if not video_src or not os.path.exists(video_src):
+            QMessageBox.warning(self, "Không tìm thấy video", f"Không tìm thấy file video của Camera {self.current_cam_key}: {video_src}")
+            return
+
+        self.status_banner.setText("⏳ Đang phân tích luồng di chuyển và vạch phân làn từ video...")
+        QApplication.processEvents()
+
+        from core.tracker_analytics import auto_detect_road_profile
+        try:
+            profile = auto_detect_road_profile(video_src, max_frames=45)
+            mode = profile.get("direction_mode", "ANY")
+            div_line = profile.get("divider_line", [[427, 150], [427, 470]])
+            reason = profile.get("reason", "")
+
+            cfg.direction_mode = mode
+            cfg.divider_line = div_line
+            if hasattr(self, "worker") and self.worker.engine is not None:
+                self.worker.engine.config = cfg
+            self.config_mgr.save()
+
+            self._sync_ui_controls_from_config(cfg)
+            self._rerender_paused_canvas()
+
+            self.status_banner.setText(f"✅ Tự động định làn thành công: [{mode}] — {reason}")
+            QMessageBox.information(
+                self,
+                "Tự Động Định Làn & Chiều Đường",
+                f"Đã phân tích xong luồng giao thông cho CAM {self.current_cam_key}:\n\n"
+                f"• Chiều đường đề xuất: {mode}\n"
+                f"• Vạch phân làn đề xuất: {div_line}\n"
+                f"• Căn cứ phân tích: {reason}\n\n"
+                f"Cấu hình đã được lưu và áp dụng tự động!"
+            )
+        except Exception as e:
+            QMessageBox.warning(self, "Lỗi phân tích", f"Không thể tự động phân tích luồng đường: {e}")
 
     def _reset_current_cam_config(self) -> None:
         cfg = self.config_mgr.reset_camera_to_default(self.current_cam_key)
@@ -1855,6 +1911,7 @@ class TrafficMonitoringWindow(QMainWindow):
         self.btn_draw_line.setText("✏️ Draw Line" if is_en else "✏️ Vẽ Vạch Đếm")
         self.btn_draw_roi.setText("⬠ Draw ROI" if is_en else "⬠ Vẽ Vùng ROI")
         self.btn_draw_divider.setText("🛣️ Draw Divider" if is_en else "🛣️ Vẽ Phân Làn")
+        self.btn_auto_lane.setText("🪄 Auto Lane" if is_en else "🪄 Tự Định Làn & Chiều")
         self.btn_reset_cfg.setText("🔄 Default Cam" if is_en else "🔄 Mặc định Cam")
 
         self.lbl_telemetry_title.setText(
@@ -1886,6 +1943,7 @@ class TrafficMonitoringWindow(QMainWindow):
         self.chk_speed.setText("Overspeed detection" if is_en else "Bắt quá tốc độ")
         self.chk_wrong_way.setText("Wrong-way / Lane violation" if is_en else "Bắt ngược chiều / Lấn làn")
         self.chk_illegal_parking.setText("Illegal parking" if is_en else "Bắt dừng đỗ trái phép")
+        self.chk_no_left_turn.setText("No-left-turn sign (P.123a)" if is_en else "Bắt cấm rẽ trái (P.123a)")
         self.chk_calibrated.setText("Homography calibrated (m)" if is_en else "Đã hiệu chuẩn Homography (m)")
 
         self.edit_search.setPlaceholderText(
