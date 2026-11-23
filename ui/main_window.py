@@ -305,25 +305,9 @@ class AddCameraDialog(QDialog):
             self.combo_dir.addItem(label_txt, mode_val)
         grid.addWidget(self.combo_dir, 2, 1, 1, 3)
 
-        self.chk_rule_truck = QCheckBox("Bắt cấm xe tải (P.106a)")
-        self.chk_rule_truck.setChecked(True)
-        grid.addWidget(self.chk_rule_truck, 3, 0, 1, 2)
-
-        self.chk_rule_speed = QCheckBox("Bắt quá tốc độ")
-        self.chk_rule_speed.setChecked(True)
-        grid.addWidget(self.chk_rule_speed, 3, 2, 1, 2)
-
-        self.chk_rule_wrong = QCheckBox("Bắt đi ngược chiều / Lấn làn")
-        self.chk_rule_wrong.setChecked(True)
-        grid.addWidget(self.chk_rule_wrong, 4, 0, 1, 2)
-
-        self.chk_rule_parking = QCheckBox("Bắt dừng đỗ trái phép")
-        self.chk_rule_parking.setChecked(False)
-        grid.addWidget(self.chk_rule_parking, 4, 2, 1, 2)
-
-        self.chk_rule_left_turn = QCheckBox("Bắt lỗi cấm rẽ trái (P.123a)")
-        self.chk_rule_left_turn.setChecked(True)
-        grid.addWidget(self.chk_rule_left_turn, 5, 0, 1, 4)
+        info_lbl = QLabel("💡 <i>Các quy tắc biển cấm (rẽ trái, cấm tải, cấm dừng đỗ) sẽ do AI tự động nhận diện từ video.</i>")
+        info_lbl.setStyleSheet("color: #8b949e; font-size: 11px;")
+        grid.addWidget(info_lbl, 3, 0, 1, 4)
 
         layout.addWidget(cfg_group)
 
@@ -448,11 +432,11 @@ class AddCameraDialog(QDialog):
             speed_limit_kmh=float(self.spin_speed.value()),
             congestion_threshold=int(self.spin_cong.value()),
             is_speed_calibrated=False,
-            enable_no_truck_rule=self.chk_rule_truck.isChecked(),
-            enable_speed_rule=self.chk_rule_speed.isChecked(),
-            enable_wrong_way_rule=self.chk_rule_wrong.isChecked(),
-            enable_illegal_parking_rule=self.chk_rule_parking.isChecked(),
-            enable_no_left_turn_rule=self.chk_rule_left_turn.isChecked(),
+            enable_no_truck_rule=True,
+            enable_speed_rule=True,
+            enable_wrong_way_rule=True,
+            enable_illegal_parking_rule=True,
+            enable_no_left_turn_rule=True,
         )
         self.accept()
 
@@ -1327,31 +1311,32 @@ class TrafficMonitoringWindow(QMainWindow):
         self.combo_direction.currentIndexChanged.connect(self._on_rule_param_changed)
         rules_layout.addWidget(self.combo_direction, 1, 1, 1, 3)
 
-        self.chk_no_truck = QCheckBox("Bắt cấm xe tải (P.106a)")
-        self.chk_no_truck.stateChanged.connect(self._on_rule_param_changed)
-        rules_layout.addWidget(self.chk_no_truck, 2, 0, 1, 2)
-
-        self.chk_speed = QCheckBox("Bắt quá tốc độ")
-        self.chk_speed.stateChanged.connect(self._on_rule_param_changed)
-        rules_layout.addWidget(self.chk_speed, 2, 2, 1, 2)
-
-        self.chk_wrong_way = QCheckBox("Bắt ngược chiều / Lấn làn")
-        self.chk_wrong_way.stateChanged.connect(self._on_rule_param_changed)
-        rules_layout.addWidget(self.chk_wrong_way, 3, 0, 1, 2)
-
-        self.chk_illegal_parking = QCheckBox("Bắt dừng đỗ trái phép")
-        self.chk_illegal_parking.stateChanged.connect(self._on_rule_param_changed)
-        rules_layout.addWidget(self.chk_illegal_parking, 3, 2, 1, 2)
-
-        self.chk_no_left_turn = QCheckBox("Bắt cấm rẽ trái (P.123a)")
-        self.chk_no_left_turn.stateChanged.connect(self._on_rule_param_changed)
-        rules_layout.addWidget(self.chk_no_left_turn, 4, 0, 1, 2)
-
         self.chk_calibrated = QCheckBox("Đã hiệu chuẩn Homography (m)")
         self.chk_calibrated.stateChanged.connect(self._on_rule_param_changed)
-        rules_layout.addWidget(self.chk_calibrated, 4, 2, 1, 2)
+        rules_layout.addWidget(self.chk_calibrated, 2, 0, 1, 4)
 
         tab_rules_layout.addLayout(rules_layout)
+
+        self.auto_box = QGroupBox("🛡️ GIÁM SÁT TỰ ĐỘNG BẰNG AI (CAMERA AUTO-ENFORCEMENT)")
+        self.auto_box.setStyleSheet(
+            "QGroupBox { font-weight: bold; color: #38bdf8; border: 1px solid #1e293b; "
+            "border-radius: 6px; margin-top: 6px; padding: 10px; background-color: #0b1120; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }"
+        )
+        auto_layout = QVBoxLayout(self.auto_box)
+        auto_layout.setSpacing(6)
+
+        self.lbl_auto_signs_info = QLabel(
+            "• 🚸 <b>Biển cấm rẽ (P.123a, P.103c, P.137):</b> Tự động bật bắt lỗi khi phát hiện biển.<br>"
+            "• 🚛 <b>Biển cấm xe tải (P.106a):</b> Tự động phát hiện xe tải đi vào tuyến cấm.<br>"
+            "• 🚫 <b>Biển cấm dừng/đỗ (P.130, P.131a):</b> Tự động phát hiện xe dừng đỗ trái phép.<br>"
+            "• ⚡ <b>Biển giới hạn tốc độ (P.127):</b> Tự động đồng bộ ngưỡng phạt theo biển thực tế.<br>"
+            "• 🔄 <b>Đi ngược chiều / Lấn làn:</b> Tự động giám sát theo chiều làn đường đã cấu hình."
+        )
+        self.lbl_auto_signs_info.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_auto_signs_info.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        auto_layout.addWidget(self.lbl_auto_signs_info)
+        tab_rules_layout.addWidget(self.auto_box)
 
         self.lbl_rule_hint = QLabel(
             "💡 Mẹo vận hành:\n"
@@ -1485,12 +1470,6 @@ class TrafficMonitoringWindow(QMainWindow):
                 idx = i
                 break
         self.combo_direction.setCurrentIndex(idx)
-
-        self.chk_no_truck.setChecked(cfg.enable_no_truck_rule)
-        self.chk_speed.setChecked(cfg.enable_speed_rule)
-        self.chk_wrong_way.setChecked(cfg.enable_wrong_way_rule)
-        self.chk_illegal_parking.setChecked(getattr(cfg, "enable_illegal_parking_rule", False))
-        self.chk_no_left_turn.setChecked(getattr(cfg, "enable_no_left_turn_rule", True))
         self.chk_calibrated.setChecked(cfg.is_speed_calibrated)
         self._updating_ui = False
 
@@ -1501,12 +1480,12 @@ class TrafficMonitoringWindow(QMainWindow):
         cfg.speed_limit_kmh = float(self.spin_speed_limit.value())
         cfg.congestion_threshold = int(self.spin_congestion.value())
         cfg.direction_mode = str(self.combo_direction.currentData())
-        cfg.enable_no_truck_rule = self.chk_no_truck.isChecked()
-        cfg.enable_speed_rule = self.chk_speed.isChecked()
-        cfg.enable_wrong_way_rule = self.chk_wrong_way.isChecked()
-        cfg.enable_illegal_parking_rule = self.chk_illegal_parking.isChecked()
-        cfg.enable_no_left_turn_rule = self.chk_no_left_turn.isChecked()
         cfg.is_speed_calibrated = self.chk_calibrated.isChecked()
+        cfg.enable_no_truck_rule = True
+        cfg.enable_speed_rule = True
+        cfg.enable_wrong_way_rule = True
+        cfg.enable_illegal_parking_rule = True
+        cfg.enable_no_left_turn_rule = True
 
         ok, msg = cfg.validate()
         if not ok:
@@ -1939,12 +1918,23 @@ class TrafficMonitoringWindow(QMainWindow):
         self.lbl_speed_limit_txt.setText("Speed limit (km/h):" if is_en else "Tốc độ tối đa (km/h):")
         self.lbl_cong_txt.setText("Jam threshold (ROI):" if is_en else "Ngưỡng kẹt xe (ROI):")
         self.lbl_dir_txt.setText("Road direction:" if is_en else "Chiều làn đường:")
-        self.chk_no_truck.setText("No-truck sign (P.106a)" if is_en else "Bắt cấm xe tải (P.106a)")
-        self.chk_speed.setText("Overspeed detection" if is_en else "Bắt quá tốc độ")
-        self.chk_wrong_way.setText("Wrong-way / Lane violation" if is_en else "Bắt ngược chiều / Lấn làn")
-        self.chk_illegal_parking.setText("Illegal parking" if is_en else "Bắt dừng đỗ trái phép")
-        self.chk_no_left_turn.setText("No-left-turn sign (P.123a)" if is_en else "Bắt cấm rẽ trái (P.123a)")
         self.chk_calibrated.setText("Homography calibrated (m)" if is_en else "Đã hiệu chuẩn Homography (m)")
+        if hasattr(self, "auto_box"):
+            self.auto_box.setTitle("🛡️ AI CAMERA AUTO-ENFORCEMENT" if is_en else "🛡️ GIÁM SÁT TỰ ĐỘNG BẰNG AI (CAMERA AUTO-ENFORCEMENT)")
+        if hasattr(self, "lbl_auto_signs_info"):
+            self.lbl_auto_signs_info.setText(
+                "• 🚸 <b>No-left-turn signs (P.123a, P.103c, P.137):</b> Auto-enforced when sign is detected.<br>"
+                "• 🚛 <b>No-truck sign (P.106a):</b> Auto-detects trucks entering restricted roads.<br>"
+                "• 🚫 <b>No-parking signs (P.130, P.131a):</b> Auto-detects stationary vehicles in no-parking zones.<br>"
+                "• ⚡ <b>Speed limit sign (P.127):</b> Auto-syncs speed limit when detected.<br>"
+                "• 🔄 <b>Wrong-way / Lane violation:</b> Auto-enforced based on configured road direction."
+                if is_en else
+                "• 🚸 <b>Biển cấm rẽ (P.123a, P.103c, P.137):</b> Tự động bật bắt lỗi khi phát hiện biển.<br>"
+                "• 🚛 <b>Biển cấm xe tải (P.106a):</b> Tự động phát hiện xe tải đi vào tuyến cấm.<br>"
+                "• 🚫 <b>Biển cấm dừng/đỗ (P.130, P.131a):</b> Tự động phát hiện xe dừng đỗ trái phép.<br>"
+                "• ⚡ <b>Biển giới hạn tốc độ (P.127):</b> Tự động đồng bộ ngưỡng phạt theo biển thực tế.<br>"
+                "• 🔄 <b>Đi ngược chiều / Lấn làn:</b> Tự động giám sát theo chiều làn đường đã cấu hình."
+            )
 
         self.edit_search.setPlaceholderText(
             "🔍 Search plate, vehicle type, violation..."

@@ -117,6 +117,7 @@ class TrafficAnalyticsEngine:
         self.max_sign_conf: float = 0.0
         self.rule_no_truck_detected: bool = False
         self.rule_no_left_turn_detected: bool = False
+        self.rule_no_parking_detected: bool = False
         self.active_signs: List[DetectedSign] = []
 
         # Ring buffers for Before/During/After timeline & short MP4 evidence clips
@@ -131,7 +132,7 @@ class TrafficAnalyticsEngine:
         self.new_violations: List[ViolationRecord] = []
 
     def update_signs(self, signs: List[DetectedSign]) -> None:
-        """Requires multi-frame or above-threshold sign detection to confirm P.106a and P.123a rules."""
+        """Requires multi-frame or above-threshold sign detection to confirm P.106a, P.123a, and P.130/P.131 rules."""
         for s in signs:
             code = s.sign_code.upper()
             if ("106" in code or "P.106A" in code) and s.conf >= 0.18:
@@ -150,6 +151,15 @@ class TrafficAnalyticsEngine:
                 if s not in self.active_signs:
                     self.active_signs.append(s)
                 self.rule_no_left_turn_detected = True
+
+            # Support all Vietnamese No-Stopping / No-Parking codes (P.130, P.131a, P.131b, P.131c)
+            if (
+                any(k in code for k in ("130", "131", "P.130", "P.131"))
+                and s.conf >= 0.15
+            ):
+                if s not in self.active_signs:
+                    self.active_signs.append(s)
+                self.rule_no_parking_detected = True
 
     def _estimate_speed_kmh(
         self, track_id: int, history: Deque[Tuple[int, int, int, int, float, float]]
@@ -551,14 +561,14 @@ class TrafficAnalyticsEngine:
                     # Rule D: Illegal Parking / Stationary in No-Parking ROI
                     elif (
                         in_roi
-                        and getattr(self.config, "enable_illegal_parking_rule", False)
+                        and (self.rule_no_parking_detected or getattr(self.config, "enable_illegal_parking_rule", False))
                         and self.traffic_status == "NORMAL"
                         and self.stationary_streaks.get(tid, 0) >= 6
                     ):
                         violation_reason = "Dung do trai phep"
                         trigger_detail = (
                             f"Dung do bat dong trong ROI {self.stationary_streaks[tid]} chu ky lien tiep "
-                            f"(dich chuyen < 6px); Veh conf={mean_veh_conf:.2f}"
+                            f"(dich chuyen < 6px); Sign P.130/P.131; Veh conf={mean_veh_conf:.2f}"
                         )
                     else:
                         self.overspeed_streaks[tid] = max(0, self.overspeed_streaks.get(tid, 0) - 1)

@@ -297,7 +297,7 @@
     "real_world_width_m": 22.0,
     "real_world_length_m": 45.0,
     "is_speed_calibrated": true,
-    "speed_limit_kmh": 80.0,
+    "speed_limit_kmh": 35.0,
     "meters_per_pixel": 0.165,
     "congestion_threshold": 10,
     "min_observation_frames": 4,
@@ -305,11 +305,11 @@
     "min_vehicle_conf": 0.45,
     "min_sign_conf": 0.35,
     "min_plate_conf": 0.65,
-    "enable_no_truck_rule": false,
+    "enable_no_truck_rule": true,
     "enable_speed_rule": true,
     "enable_wrong_way_rule": true,
-    "enable_illegal_parking_rule": false,
-    "enable_no_left_turn_rule": false
+    "enable_illegal_parking_rule": true,
+    "enable_no_left_turn_rule": true
   },
   "5": {
     "cam_key": "5",
