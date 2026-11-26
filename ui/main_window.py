@@ -40,12 +40,13 @@ from core.ai_voice_narrator import (
     verify_gemini_api_key,
 )
 from core.config_manager import CameraConfig, ConfigManager
-from core.database import ViolationDatabase, ViolationRecord
+from core.database import VehicleOwner, ViolationDatabase, ViolationRecord
 from core.detector import UnifiedTrafficDetector
 from core.logger import get_app_logger
 from core.plate_anpr import LicensePlateANPR
 from core.renderer import render_annotated_canvas
 from core.stream_reader import is_live_stream, parse_video_source
+from core.ticket_pdf import generate_violation_ticket_pdf
 from ui.inference_worker import VideoInferenceWorker
 from ui.video_canvas import InteractiveVideoCanvas
 
@@ -67,13 +68,158 @@ VERIFICATION_STATUSES = [
 ]
 
 
+class VehicleRegistryDialog(QDialog):
+    """Manage the relational vehicle_registry table (plate -> owner info)."""
+
+    def __init__(self, db: ViolationDatabase, prefill_plate: str = "", parent=None):
+        super().__init__(parent)
+        self.db = db
+        self.setWindowTitle("🚗 Cơ Sở Dữ Liệu Đăng Ký Xe & Chủ Phương Tiện")
+        self.resize(920, 540)
+        self.setStyleSheet(
+            """
+            QDialog, QWidget { background-color: #161b22; color: #e6edf3; font-family: 'Segoe UI'; font-size: 12px; }
+            QLineEdit { background-color: #0d1117; border: 1px solid #30363d; border-radius: 4px; padding: 5px; color: #e6edf3; }
+            QTableWidget { background-color: #0d1117; gridline-color: #263042; border: 1px solid #30363d; }
+            QHeaderView::section { background-color: #21262d; color: #cbd5e1; padding: 5px; border: none; font-weight: bold; }
+            QPushButton { background-color: #21262d; border: 1px solid #30363d; border-radius: 6px; padding: 6px 12px; color: #e6edf3; font-weight: bold; }
+            QPushButton:hover { background-color: #30363d; }
+            """
+        )
+
+        layout = QVBoxLayout(self)
+
+        search_row = QHBoxLayout()
+        self.edit_search = QLineEdit()
+        self.edit_search.setPlaceholderText("🔍 Tìm theo biển số, tên chủ xe, SĐT...")
+        self.edit_search.textChanged.connect(self._refresh_table)
+        search_row.addWidget(self.edit_search, stretch=1)
+        layout.addLayout(search_row)
+
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(
+            ["Biển số", "Chủ phương tiện", "CCCD / MST", "SĐT", "Nhãn hiệu", "Màu sắc", "Địa chỉ"]
+        )
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.itemSelectionChanged.connect(self._on_row_selected)
+        layout.addWidget(self.table, stretch=1)
+
+        form_box = QGroupBox("➕ Thêm / Cập nhật Thông tin Chủ xe")
+        form_grid = QGridLayout(form_box)
+        self.inp_plate = QLineEdit(prefill_plate if prefill_plate != "KHÔNG ĐỌC ĐƯỢC" else "")
+        self.inp_plate.setPlaceholderText("VD: 51F-123.45")
+        self.inp_owner = QLineEdit()
+        self.inp_owner.setPlaceholderText("Họ và tên chủ xe / Doanh nghiệp")
+        self.inp_cccd = QLineEdit()
+        self.inp_cccd.setPlaceholderText("Số CCCD hoặc MST")
+        self.inp_phone = QLineEdit()
+        self.inp_phone.setPlaceholderText("Số điện thoại")
+        self.inp_brand = QLineEdit()
+        self.inp_brand.setPlaceholderText("VD: Toyota Vios / Honda SH")
+        self.inp_color = QLineEdit()
+        self.inp_color.setPlaceholderText("VD: Trắng / Đen")
+        self.inp_address = QLineEdit()
+        self.inp_address.setPlaceholderText("Địa chỉ thường trú / đăng ký xe")
+
+        form_grid.addWidget(QLabel("Biển số *:"), 0, 0)
+        form_grid.addWidget(self.inp_plate, 0, 1)
+        form_grid.addWidget(QLabel("Chủ xe *:"), 0, 2)
+        form_grid.addWidget(self.inp_owner, 0, 3)
+        form_grid.addWidget(QLabel("CCCD / MST:"), 0, 4)
+        form_grid.addWidget(self.inp_cccd, 0, 5)
+
+        form_grid.addWidget(QLabel("SĐT:"), 1, 0)
+        form_grid.addWidget(self.inp_phone, 1, 1)
+        form_grid.addWidget(QLabel("Nhãn hiệu:"), 1, 2)
+        form_grid.addWidget(self.inp_brand, 1, 3)
+        form_grid.addWidget(QLabel("Màu sắc:"), 1, 4)
+        form_grid.addWidget(self.inp_color, 1, 5)
+
+        form_grid.addWidget(QLabel("Địa chỉ:"), 2, 0)
+        form_grid.addWidget(self.inp_address, 2, 1, 1, 5)
+
+        btn_row = QHBoxLayout()
+        btn_save = QPushButton("💾 Lưu Chủ xe")
+        btn_save.setStyleSheet("background-color: #238636; border-color: #2ea043; color: white;")
+        btn_save.clicked.connect(self._save_owner)
+        btn_row.addWidget(btn_save)
+
+        btn_del = QPushButton("🗑️ Xóa dòng chọn")
+        btn_del.setStyleSheet("background-color: #da3633; border-color: #f85149; color: white;")
+        btn_del.clicked.connect(self._delete_owner)
+        btn_row.addWidget(btn_del)
+
+        btn_row.addStretch()
+        btn_close = QPushButton("Đóng")
+        btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(btn_close)
+        form_grid.addLayout(btn_row, 3, 0, 1, 6)
+
+        layout.addWidget(form_box)
+        self._owners: List[VehicleOwner] = []
+        self._refresh_table()
+
+    def _refresh_table(self) -> None:
+        self._owners = self.db.list_vehicle_owners(self.edit_search.text())
+        self.table.setRowCount(len(self._owners))
+        for idx, o in enumerate(self._owners):
+            vals = [o.plate_display, o.owner_name, o.cccd, o.phone, o.vehicle_brand, o.vehicle_color, o.address]
+            for c, val in enumerate(vals):
+                self.table.setItem(idx, c, QTableWidgetItem(val))
+
+    def _on_row_selected(self) -> None:
+        row = self.table.currentRow()
+        if 0 <= row < len(self._owners):
+            o = self._owners[row]
+            self.inp_plate.setText(o.plate_display)
+            self.inp_owner.setText(o.owner_name)
+            self.inp_cccd.setText(o.cccd)
+            self.inp_phone.setText(o.phone)
+            self.inp_brand.setText(o.vehicle_brand)
+            self.inp_color.setText(o.vehicle_color)
+            self.inp_address.setText(o.address)
+
+    def _save_owner(self) -> None:
+        plate = self.inp_plate.text().strip()
+        owner = self.inp_owner.text().strip()
+        if not plate or not owner:
+            QMessageBox.warning(self, "Thiếu thông tin", "Vui lòng nhập Biển số và Tên chủ phương tiện.")
+            return
+        self.db.upsert_vehicle_owner(
+            plate_display=plate,
+            owner_name=owner,
+            cccd=self.inp_cccd.text(),
+            phone=self.inp_phone.text(),
+            address=self.inp_address.text(),
+            vehicle_brand=self.inp_brand.text(),
+            vehicle_color=self.inp_color.text(),
+        )
+        self._refresh_table()
+
+    def _delete_owner(self) -> None:
+        row = self.table.currentRow()
+        if 0 <= row < len(self._owners):
+            o = self._owners[row]
+            self.db.delete_vehicle_owner(o.plate_key)
+            self._refresh_table()
+
+
 class EvidenceAndReviewDialog(QDialog):
     """
     Modal dialog to inspect:
     1. Full composite violation report image
     2. 3-frame Before / During / After timeline progression strip
-    3. Full audit metadata (Vehicle/Sign/Plate confidences, model version, trigger reason)
-    4. Manual verification & editing of license plate, violation type, and confirmation status
+    3. Full audit metadata + relational Owner & Fine Tariff lookup
+    4. Manual verification & editing of license plate, violation type, confirmation status, and PDF ticket export
     """
 
     def __init__(self, record: ViolationRecord, db: ViolationDatabase, parent=None):
@@ -85,12 +231,12 @@ class EvidenceAndReviewDialog(QDialog):
         self.setWindowTitle(
             f"Hồ Sơ Bằng Chứng & Xác Minh Vi Phạm #{record.id} - {record.camera_id} (Track #{record.track_id})"
         )
-        self.resize(1160, 720)
+        self.resize(1180, 760)
         self.setStyleSheet(
             """
             QDialog, QWidget { background-color: #161b22; color: #e6edf3; font-family: 'Segoe UI'; }
             QLineEdit, QComboBox { background-color: #0d1117; border: 1px solid #30363d; border-radius: 4px; padding: 5px; color: #e6edf3; }
-            QPushButton { background-color: #238636; border: 1px solid #2ea043; border-radius: 6px; padding: 7px 14px; color: white; font-weight: bold; }
+            QPushButton { background-color: #238636; border: 1px solid #2ea043; border-radius: 6px; padding: 7px 12px; color: white; font-weight: bold; }
             QPushButton:hover { background-color: #2ea043; }
             """
         )
@@ -109,7 +255,7 @@ class EvidenceAndReviewDialog(QDialog):
         if os.path.exists(record.image_path):
             pix = QPixmap(record.image_path)
             lbl_composite.setPixmap(
-                pix.scaled(1100, 430, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                pix.scaled(1100, 390, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             )
         else:
             lbl_composite.setText(f"Không tìm thấy ảnh biên bản: {record.image_path}")
@@ -120,7 +266,7 @@ class EvidenceAndReviewDialog(QDialog):
         if record.timeline_path and os.path.exists(record.timeline_path):
             pix_tl = QPixmap(record.timeline_path)
             lbl_timeline.setPixmap(
-                pix_tl.scaled(1100, 430, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                pix_tl.scaled(1100, 390, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             )
         else:
             lbl_timeline.setText("Không có ảnh chuỗi Trước - Trong - Sau sự kiện cho bản ghi cũ này.")
@@ -143,48 +289,145 @@ class EvidenceAndReviewDialog(QDialog):
         )
         audit_box.setWordWrap(True)
         audit_box.setStyleSheet(
-            "background-color: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 10px; font-size: 12px;"
+            "background-color: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 9px; font-size: 12px;"
         )
         layout.addWidget(audit_box)
 
-        # Manual Review & Edit Form
-        edit_group = QGroupBox("✏️ KIỂM TRA && XÁC NHẬN THỦ CÔNG (MANUAL OPERATOR REVIEW)")
-        edit_layout = QHBoxLayout(edit_group)
+        # Relational Owner + Fine Tariff Info Box
+        self.owner_box = QLabel()
+        self.owner_box.setWordWrap(True)
+        self.owner_box.setStyleSheet(
+            "background-color: #0d1522; border: 1px solid #1f6feb; border-radius: 6px; padding: 9px; font-size: 12px;"
+        )
+        layout.addWidget(self.owner_box)
 
-        edit_layout.addWidget(QLabel("Biển số xe:"))
+        # Manual Review & Edit Form
+        edit_group = QGroupBox("✏️ KIỂM TRA && XÁC NHẬN THỦ CÔNG (HUMAN-IN-THE-LOOP)")
+        edit_vbox = QVBoxLayout(edit_group)
+        edit_row1 = QHBoxLayout()
+
+        edit_row1.addWidget(QLabel("Biển số xe:"))
         self.edit_plate = QLineEdit(record.plate_number)
         self.edit_plate.setMinimumWidth(140)
-        edit_layout.addWidget(self.edit_plate)
+        self.edit_plate.textChanged.connect(self._refresh_relational_info)
+        edit_row1.addWidget(self.edit_plate)
 
-        edit_layout.addWidget(QLabel("Loại vi phạm:"))
+        btn_reg_owner = QPushButton("➕ Lưu Chủ xe")
+        btn_reg_owner.setStyleSheet("background-color: #30363d; border-color: #484f58;")
+        btn_reg_owner.setToolTip("Mở danh bạ để đăng ký/cập nhật chủ xe cho biển số này")
+        btn_reg_owner.clicked.connect(self._open_registry_for_plate)
+        edit_row1.addWidget(btn_reg_owner)
+
+        edit_row1.addWidget(QLabel("Loại vi phạm:"))
         self.edit_violation = QLineEdit(record.violation_type)
-        self.edit_violation.setMinimumWidth(190)
-        edit_layout.addWidget(self.edit_violation)
+        self.edit_violation.setMinimumWidth(180)
+        self.edit_violation.textChanged.connect(self._refresh_relational_info)
+        edit_row1.addWidget(self.edit_violation)
 
-        edit_layout.addWidget(QLabel("Trạng thái xác minh:"))
+        edit_row1.addWidget(QLabel("Trạng thái:"))
         self.combo_status = QComboBox()
         for st in VERIFICATION_STATUSES:
             self.combo_status.addItem(st)
         if record.verification_status in VERIFICATION_STATUSES:
             self.combo_status.setCurrentText(record.verification_status)
-        edit_layout.addWidget(self.combo_status)
+        edit_row1.addWidget(self.combo_status)
+        edit_vbox.addLayout(edit_row1)
 
+        edit_row2 = QHBoxLayout()
         btn_clip = QPushButton("🎬 Mở Clip MP4")
         btn_clip.setStyleSheet("background-color: #1f6feb; border-color: #388bfd;")
         btn_clip.setEnabled(bool(record.clip_path and os.path.exists(record.clip_path)))
         btn_clip.clicked.connect(self._open_evidence_clip)
-        edit_layout.addWidget(btn_clip)
+        edit_row2.addWidget(btn_clip)
+
+        btn_pdf = QPushButton("📄 Xuất Giấy Phạt (PDF)")
+        btn_pdf.setStyleSheet("background-color: #9e6a03; border-color: #d29922;")
+        btn_pdf.clicked.connect(self._export_ticket_pdf)
+        edit_row2.addWidget(btn_pdf)
+
+        edit_row2.addStretch()
 
         btn_save = QPushButton("💾 Lưu Xác Nhận")
         btn_save.clicked.connect(self._save_manual_review)
-        edit_layout.addWidget(btn_save)
+        edit_row2.addWidget(btn_save)
 
         btn_reject = QPushButton("🚫 Đánh Dấu Báo Nhầm")
         btn_reject.setStyleSheet("background-color: #da3633; border-color: #f85149;")
         btn_reject.clicked.connect(self._mark_false_positive)
-        edit_layout.addWidget(btn_reject)
+        edit_row2.addWidget(btn_reject)
+        edit_vbox.addLayout(edit_row2)
 
         layout.addWidget(edit_group)
+        self._refresh_relational_info()
+
+    def _refresh_relational_info(self) -> None:
+        plate_txt = self.edit_plate.text().strip()
+        viol_txt = self.edit_violation.text().strip() or self.record.violation_type
+        owner = self.db.lookup_vehicle_owner(plate_txt)
+        tariff = self.db.lookup_fine_tariff(viol_txt, self.record.vehicle_type)
+
+        if owner is not None:
+            owner_html = (
+                f"<b>👤 Chủ phương tiện (CSDL Đăng ký xe):</b> "
+                f"<span style='color:#3fb950; font-weight:bold;'>{owner.owner_name}</span> | "
+                f"<b>CCCD/MST:</b> {owner.cccd or '---'} | <b>SĐT:</b> {owner.phone or '---'}<br>"
+                f"• <b>Xe:</b> {owner.vehicle_brand or '---'} ({owner.vehicle_color or '---'}) | "
+                f"<b>Địa chỉ:</b> {owner.address or '---'}"
+            )
+        else:
+            owner_html = (
+                f"<b>👤 Chủ phương tiện (CSDL Đăng ký xe):</b> "
+                f"<span style='color:#ffa657;'>Chưa có dữ liệu đăng ký cho biển số '{plate_txt}'.</span> "
+                f"(Bấm <i>'➕ Lưu Chủ xe'</i> để thêm vào CSDL)"
+            )
+
+        if tariff is not None:
+            tariff_html = (
+                f"<br><b>⚖️ Mức phạt tham khảo:</b> <span style='color:#ffea00; font-weight:bold;'>{tariff.fine_display}</span> "
+                f"<i>({tariff.legal_clause})</i>"
+            )
+        else:
+            tariff_html = "<br><b>⚖️ Mức phạt tham khảo:</b> <i>Theo Nghị định 168/2024/NĐ-CP</i>"
+
+        self.owner_box.setText(owner_html + tariff_html)
+
+    def _open_registry_for_plate(self) -> None:
+        dlg = VehicleRegistryDialog(self.db, prefill_plate=self.edit_plate.text().strip(), parent=self)
+        dlg.exec()
+        self._refresh_relational_info()
+
+    def _export_ticket_pdf(self) -> None:
+        plate_txt = self.edit_plate.text().strip() or self.record.plate_number
+        viol_txt = self.edit_violation.text().strip() or self.record.violation_type
+        status_txt = self.combo_status.currentText()
+        if self.record.id is not None:
+            self.updated_record = self.db.update_violation_manual(
+                self.record.id, plate_txt, viol_txt, status_txt
+            )
+            if self.updated_record is not None:
+                self.record = self.updated_record
+
+        safe_plate = "".join(c if c.isalnum() else "_" for c in plate_txt)
+        default_name = f"violations/giay_phat_{self.record.id or 0}_{safe_plate}.pdf"
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Xuất Biên Bản Phạt Nguội (PDF)",
+            default_name,
+            "PDF Files (*.pdf)",
+        )
+        if not save_path:
+            return
+        owner = self.db.lookup_vehicle_owner(self.record.plate_number)
+        tariff = self.db.lookup_fine_tariff(self.record.violation_type, self.record.vehicle_type)
+        generate_violation_ticket_pdf(save_path, self.record, owner=owner, tariff=tariff)
+        reply = QMessageBox.question(
+            self,
+            "Xuất Giấy Phạt Thành Công",
+            f"Đã tạo Biên bản Phạt nguội PDF tại:\n{save_path}\n\nBạn có muốn mở file PDF ngay bây giờ không?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(save_path)))
 
     def _open_evidence_clip(self) -> None:
         if self.record.clip_path and os.path.exists(self.record.clip_path):
@@ -1262,10 +1505,24 @@ class TrafficMonitoringWindow(QMainWindow):
         self.btn_speak_selected.clicked.connect(self._speak_selected_violation)
         btn_col.addWidget(self.btn_speak_selected)
 
-        self.btn_export_csv = QPushButton("📥 Xuất CSV")
-        self.btn_export_csv.setFixedWidth(154)
+        self.btn_export_pdf = QPushButton("📄 Giấy Phạt PDF")
+        self.btn_export_pdf.setFixedWidth(154)
+        self.btn_export_pdf.setStyleSheet("background-color: #9e6a03; border-color: #d29922; color: white;")
+        self.btn_export_pdf.clicked.connect(self._export_selected_pdf)
+        btn_col.addWidget(self.btn_export_pdf)
+
+        row_tools = QHBoxLayout()
+        row_tools.setSpacing(4)
+        self.btn_export_csv = QPushButton("📥 CSV")
+        self.btn_export_csv.setFixedWidth(75)
         self.btn_export_csv.clicked.connect(self._export_csv_report)
-        btn_col.addWidget(self.btn_export_csv)
+        row_tools.addWidget(self.btn_export_csv)
+
+        self.btn_vehicle_registry = QPushButton("🚗 Chủ xe")
+        self.btn_vehicle_registry.setFixedWidth(75)
+        self.btn_vehicle_registry.clicked.connect(self._open_vehicle_registry)
+        row_tools.addWidget(self.btn_vehicle_registry)
+        btn_col.addLayout(row_tools)
 
         anpr_layout.addLayout(btn_col)
         viol_layout.addWidget(anpr_box)
@@ -1769,12 +2026,21 @@ class TrafficMonitoringWindow(QMainWindow):
 
     def _show_violation_preview(self, rec: ViolationRecord) -> None:
         spd_note = "Đã hiệu chuẩn" if rec.is_speed_calibrated else "Ước tính (~)"
-        reason_short = rec.trigger_reason if len(rec.trigger_reason) <= 68 else rec.trigger_reason[:65] + "..."
+        reason_short = rec.trigger_reason if len(rec.trigger_reason) <= 60 else rec.trigger_reason[:57] + "..."
+        owner = self.db.lookup_vehicle_owner(rec.plate_number)
+        tariff = self.db.lookup_fine_tariff(rec.violation_type, rec.vehicle_type)
+        owner_str = (
+            f"<span style='color:#3fb950;'>{owner.owner_name}</span>"
+            if owner is not None
+            else "<span style='color:#8b949e;'>Chưa có trong CSDL</span>"
+        )
+        fine_str = tariff.fine_display if tariff is not None else "NĐ 168/2024"
         self.lbl_anpr_details.setText(
             f"<b>Biển số:</b> <span style='color:#ffea00;'>{rec.plate_number}</span> "
-            f"<span style='color:#8b949e;'>({rec.plate_conf*100:.0f}% | {rec.plate_status})</span><br>"
+            f"<span style='color:#8b949e;'>({rec.plate_conf*100:.0f}% | {rec.plate_status})</span> "
+            f"| <b>Chủ xe:</b> {owner_str}<br>"
             f"<b>Xác minh:</b> <span style='color:#60a5fa;'>{rec.verification_status}</span> "
-            f"| <b>Tốc độ:</b> {rec.speed_kmh:.1f} km/h ({spd_note})<br>"
+            f"| <b>Tốc độ:</b> {rec.speed_kmh:.1f} km/h ({spd_note}) | <b>Phạt:</b> {fine_str}<br>"
             f"<b>Lý do:</b> <span style='color:#cbd5e1;'>{reason_short}</span>"
         )
         self.lbl_anpr_details.setToolTip(rec.trigger_reason)
@@ -1811,6 +2077,46 @@ class TrafficMonitoringWindow(QMainWindow):
             QMessageBox.information(
                 self, "Thông báo", "Hãy chọn một sự kiện trong bảng để xem bằng chứng và duyệt thủ công."
             )
+
+    def _export_selected_pdf(self) -> None:
+        row = self.table_violations.currentRow()
+        if row not in self._violations_by_row:
+            QMessageBox.information(
+                self, "Thông báo", "Hãy chọn một sự kiện vi phạm trong bảng để xuất Biên bản Phạt nguội PDF."
+            )
+            return
+        rec = self._violations_by_row[row]
+        safe_plate = "".join(c if c.isalnum() else "_" for c in rec.plate_number)
+        default_name = f"violations/giay_phat_{rec.id or 0}_{safe_plate}.pdf"
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Xuất Biên Bản Phạt Nguội (PDF)",
+            default_name,
+            "PDF Files (*.pdf)",
+        )
+        if not save_path:
+            return
+        owner = self.db.lookup_vehicle_owner(rec.plate_number)
+        tariff = self.db.lookup_fine_tariff(rec.violation_type, rec.vehicle_type)
+        generate_violation_ticket_pdf(save_path, rec, owner=owner, tariff=tariff)
+        reply = QMessageBox.question(
+            self,
+            "Xuất Giấy Phạt Thành Công",
+            f"Đã tạo Biên bản Phạt nguội PDF tại:\n{save_path}\n\nBạn có muốn mở file PDF ngay bây giờ không?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(save_path)))
+
+    def _open_vehicle_registry(self) -> None:
+        row = self.table_violations.currentRow()
+        prefill = ""
+        if row in self._violations_by_row:
+            prefill = self._violations_by_row[row].plate_number
+        dlg = VehicleRegistryDialog(self.db, prefill_plate=prefill, parent=self)
+        dlg.exec()
+        if row in self._violations_by_row:
+            self._show_violation_preview(self._violations_by_row[row])
 
     def _export_csv_report(self) -> None:
         save_path, _ = QFileDialog.getSaveFileName(
@@ -1948,7 +2254,9 @@ class TrafficMonitoringWindow(QMainWindow):
         )
         self.btn_view_evidence.setText("🔍 Review Evidence" if is_en else "🔍 Duyệt / Bằng chứng")
         self.btn_speak_selected.setText("🔊 Read Alert (AI)" if is_en else "🔊 Đọc lỗi (AI)")
-        self.btn_export_csv.setText("📥 Export CSV" if is_en else "📥 Xuất CSV")
+        self.btn_export_pdf.setText("📄 Fine PDF" if is_en else "📄 Giấy Phạt PDF")
+        self.btn_export_csv.setText("📥 CSV" if is_en else "📥 CSV")
+        self.btn_vehicle_registry.setText("🚗 Owners" if is_en else "🚗 Chủ xe")
         if hasattr(self, "right_tabs"):
             self.right_tabs.setTabText(0, "🚨 Violations && ANPR" if is_en else "🚨 Vi phạm && Duyệt ANPR")
             self.right_tabs.setTabText(1, "⚙️ Rules && Calibration" if is_en else "⚙️ Luật && Hiệu chuẩn")

@@ -3,11 +3,46 @@ import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
+import re
 from typing import List, Optional
 
 from core.logger import get_app_logger
 
 logger = get_app_logger("Database")
+
+
+def normalize_plate_key(plate: str) -> str:
+    """Normalize a license plate string for reliable relational lookup (e.g. '51F-123.45' -> '51F12345')."""
+    if not plate:
+        return ""
+    cleaned = re.sub(r"[^A-Z0-9]", "", plate.upper())
+    return cleaned
+
+
+@dataclass
+class VehicleOwner:
+    """Registered vehicle owner record mapped by normalized license plate."""
+    plate_key: str
+    plate_display: str
+    owner_name: str
+    cccd: str = ""
+    phone: str = ""
+    address: str = ""
+    vehicle_brand: str = ""
+    vehicle_color: str = ""
+    updated_at: str = ""
+
+
+@dataclass
+class FineTariff:
+    """Administrative fine tariff entry (per Decree 168/2024/ND-CP)."""
+    id: Optional[int]
+    violation_keyword: str
+    vehicle_category: str
+    fine_min: int
+    fine_max: int
+    fine_display: str
+    legal_clause: str
 
 
 @dataclass
@@ -127,7 +162,88 @@ class ViolationDatabase:
             for col_name, col_def in new_columns:
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE violations ADD COLUMN {col_name} {col_def}")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS vehicle_registry (
+                    plate_key TEXT PRIMARY KEY,
+                    plate_display TEXT NOT NULL,
+                    owner_name TEXT NOT NULL,
+                    cccd TEXT DEFAULT '',
+                    phone TEXT DEFAULT '',
+                    address TEXT DEFAULT '',
+                    vehicle_brand TEXT DEFAULT '',
+                    vehicle_color TEXT DEFAULT '',
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fine_tariffs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    violation_keyword TEXT NOT NULL,
+                    vehicle_category TEXT NOT NULL DEFAULT 'ALL',
+                    fine_min INTEGER NOT NULL,
+                    fine_max INTEGER NOT NULL,
+                    fine_display TEXT NOT NULL,
+                    legal_clause TEXT NOT NULL
+                )
+                """
+            )
+            self._seed_default_tariffs(conn)
+            self._seed_sample_registry(conn)
             conn.commit()
+
+    def _seed_default_tariffs(self, conn: sqlite3.Connection) -> None:
+        count = conn.execute("SELECT COUNT(*) FROM fine_tariffs").fetchone()[0]
+        if count > 0:
+            return
+        tariffs = [
+            ("ĐỖ XE TRÁI PHÉP", "Car", 800000, 1000000, "800.000 - 1.000.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Điều 6)"),
+            ("ĐỖ XE TRÁI PHÉP", "Truck", 800000, 1000000, "800.000 - 1.000.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Điều 6)"),
+            ("ĐỖ XE TRÁI PHÉP", "Bus", 800000, 1000000, "800.000 - 1.000.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Điều 6)"),
+            ("ĐỖ XE TRÁI PHÉP", "Motorbike", 400000, 600000, "400.000 - 600.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Điều 7)"),
+            ("DỪNG ĐỖ", "ALL", 600000, 1000000, "600.000 - 1.000.000 VNĐ", "Nghị định 168/2024/NĐ-CP"),
+            ("QUÁ TỐC ĐỘ", "Car", 4000000, 6000000, "4.000.000 - 6.000.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Điều 6)"),
+            ("QUÁ TỐC ĐỘ", "Truck", 4000000, 6000000, "4.000.000 - 6.000.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Điều 6)"),
+            ("QUÁ TỐC ĐỘ", "Motorbike", 800000, 1000000, "800.000 - 1.000.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Điều 7)"),
+            ("NGƯỢC CHIỀU", "Car", 18000000, 20000000, "18.000.000 - 20.000.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Điều 6)"),
+            ("NGƯỢC CHIỀU", "Motorbike", 4000000, 6000000, "4.000.000 - 6.000.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Điều 7)"),
+            ("CẤM RẼ", "Car", 4000000, 6000000, "4.000.000 - 6.000.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Điều 6)"),
+            ("CẤM RẼ", "Motorbike", 400000, 600000, "400.000 - 600.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Điều 7)"),
+            ("XE TẢI", "Truck", 4000000, 6000000, "4.000.000 - 6.000.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Đi vào đường cấm)"),
+            ("LẤN LÀN", "Car", 4000000, 6000000, "4.000.000 - 6.000.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Điều 6)"),
+            ("LẤN LÀN", "Motorbike", 600000, 800000, "600.000 - 800.000 VNĐ", "Nghị định 168/2024/NĐ-CP (Điều 7)"),
+        ]
+        conn.executemany(
+            """
+            INSERT INTO fine_tariffs (
+                violation_keyword, vehicle_category, fine_min, fine_max, fine_display, legal_clause
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            tariffs,
+        )
+
+    def _seed_sample_registry(self, conn: sqlite3.Connection) -> None:
+        count = conn.execute("SELECT COUNT(*) FROM vehicle_registry").fetchone()[0]
+        if count > 0:
+            return
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        samples = [
+            ("51F12345", "51F-123.45", "Nguyễn Văn An", "079090***123", "0903***456", "124 Nguyễn Thị Minh Khai, Q.3, TP.HCM", "Toyota Vios", "Trắng", now),
+            ("51G67890", "51G-678.90", "Trần Thị Minh Châu", "079192***456", "0918***789", "45 Điện Biên Phủ, Bình Thạnh, TP.HCM", "Mazda CX-5", "Đỏ", now),
+            ("59C23456", "59C-234.56", "Công ty Vận tải Phương Nam", "MST: 0312***890", "0283***112", "KCN Tân Bình, Q.Tân Phú, TP.HCM", "Hyundai Porter H150", "Xanh", now),
+            ("59P156789", "59P1-567.89", "Lê Hoàng Nam", "079201***789", "0937***234", "88 Võ Văn Ngân, TP.Thủ Đức, TP.HCM", "Honda AirBlade 150", "Đen nhám", now),
+        ]
+        conn.executemany(
+            """
+            INSERT INTO vehicle_registry (
+                plate_key, plate_display, owner_name, cccd, phone, address, vehicle_brand, vehicle_color, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            samples,
+        )
 
     def insert_violation(
         self,
@@ -386,3 +502,126 @@ class ViolationDatabase:
             conn.execute("DELETE FROM violations")
             conn.commit()
         self.sync_csv()
+
+    # ------------------------------------------------------------------
+    # Relational Vehicle Registry & Fine Tariff Lookup / CRUD
+    # ------------------------------------------------------------------
+    def lookup_vehicle_owner(self, plate_number: str) -> Optional[VehicleOwner]:
+        """Look up registered owner details by normalized license plate."""
+        key = normalize_plate_key(plate_number)
+        if not key or key in ("KHONGDOCDUOC", "UNREADABLE"):
+            return None
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT plate_key, plate_display, owner_name, cccd, phone, address, vehicle_brand, vehicle_color, updated_at
+                FROM vehicle_registry
+                WHERE plate_key = ?
+                """,
+                (key,),
+            ).fetchone()
+        if not row:
+            return None
+        return VehicleOwner(*row)
+
+    def list_vehicle_owners(self, search_text: str = "") -> List[VehicleOwner]:
+        """Return all registered vehicles, optionally filtered by plate or owner name."""
+        with sqlite3.connect(self.db_path) as conn:
+            if search_text.strip():
+                q = f"%{search_text.strip()}%"
+                q_key = f"%{normalize_plate_key(search_text)}%"
+                rows = conn.execute(
+                    """
+                    SELECT plate_key, plate_display, owner_name, cccd, phone, address, vehicle_brand, vehicle_color, updated_at
+                    FROM vehicle_registry
+                    WHERE plate_display LIKE ? OR plate_key LIKE ? OR owner_name LIKE ? OR phone LIKE ?
+                    ORDER BY updated_at DESC
+                    """,
+                    (q, q_key, q, q),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT plate_key, plate_display, owner_name, cccd, phone, address, vehicle_brand, vehicle_color, updated_at
+                    FROM vehicle_registry
+                    ORDER BY updated_at DESC
+                    """
+                ).fetchall()
+        return [VehicleOwner(*r) for r in rows]
+
+    def upsert_vehicle_owner(
+        self,
+        plate_display: str,
+        owner_name: str,
+        cccd: str = "",
+        phone: str = "",
+        address: str = "",
+        vehicle_brand: str = "",
+        vehicle_color: str = "",
+    ) -> Optional[VehicleOwner]:
+        """Insert or update a vehicle owner entry keyed by normalized license plate."""
+        key = normalize_plate_key(plate_display)
+        if not key:
+            return None
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        clean_display = plate_display.strip().upper()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO vehicle_registry (
+                    plate_key, plate_display, owner_name, cccd, phone, address, vehicle_brand, vehicle_color, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(plate_key) DO UPDATE SET
+                    plate_display = excluded.plate_display,
+                    owner_name = excluded.owner_name,
+                    cccd = excluded.cccd,
+                    phone = excluded.phone,
+                    address = excluded.address,
+                    vehicle_brand = excluded.vehicle_brand,
+                    vehicle_color = excluded.vehicle_color,
+                    updated_at = excluded.updated_at
+                """,
+                (key, clean_display, owner_name.strip(), cccd.strip(), phone.strip(), address.strip(), vehicle_brand.strip(), vehicle_color.strip(), now),
+            )
+            conn.commit()
+        return self.lookup_vehicle_owner(clean_display)
+
+    def delete_vehicle_owner(self, plate_or_key: str) -> None:
+        key = normalize_plate_key(plate_or_key)
+        if not key:
+            return
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("DELETE FROM vehicle_registry WHERE plate_key = ?", (key,))
+            conn.commit()
+
+    def lookup_fine_tariff(self, violation_type: str, vehicle_type: str) -> Optional[FineTariff]:
+        """Find the best matching fine tariff for a violation type and vehicle category."""
+        v_upper = (violation_type or "").upper()
+        veh_norm = (vehicle_type or "").strip()
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, violation_keyword, vehicle_category, fine_min, fine_max, fine_display, legal_clause
+                FROM fine_tariffs
+                """
+            ).fetchall()
+
+        best_match: Optional[FineTariff] = None
+        best_score = -1
+        for r in rows:
+            tariff = FineTariff(*r)
+            kw = tariff.violation_keyword.upper()
+            if kw not in v_upper:
+                continue
+            cat = tariff.vehicle_category.upper()
+            score = len(kw)
+            if cat == veh_norm.upper():
+                score += 100
+            elif cat == "ALL":
+                score += 10
+            else:
+                continue
+            if score > best_score:
+                best_score = score
+                best_match = tariff
+        return best_match
