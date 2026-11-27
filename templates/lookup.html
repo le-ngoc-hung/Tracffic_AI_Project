@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cổng Tra Cứu Phạt Nguội Giao Thông AI</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #1e293b;
+      --border: #2b384e;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --accent: #facc15;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top, #172554 0%, var(--bg) 48%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    .topbar {
+      background: rgba(15, 23, 42, 0.9);
+      border-bottom: 1px solid var(--border);
+      padding: 16px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-badge {
+      width: 42px;
+      height: 42px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #1d4ed8, #0ea5e9);
+      display: grid;
+      place-items: center;
+      font-size: 20px;
+      font-weight: 700;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      letter-spacing: 0.3px;
+    }
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .container {
+      max-width: 1080px;
+      margin: 28px auto;
+      padding: 0 18px 48px;
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 14px;
+      margin-bottom: 22px;
+    }
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .stat-val { font-size: 24px; font-weight: 700; margin-top: 4px; color: #60a5fa; }
+    .search-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px;
+      margin-bottom: 24px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    }
+    .search-card h2 { margin: 0 0 8px; font-size: 20px; }
+    .search-card p { margin: 0 0 16px; color: var(--muted); font-size: 14px; }
+    .search-form {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .search-input {
+      flex: 1;
+      min-width: 240px;
+      padding: 12px 16px;
+      border-radius: 10px;
+      border: 1px solid #3b4b68;
+      background: #0f172a;
+      color: var(--text);
+      font-size: 16px;
+      font-weight: 600;
+      text-transform: uppercase;
+      outline: none;
+    }
+    .search-input:focus { border-color: #60a5fa; }
+    .btn {
+      padding: 11px 20px;
+      border-radius: 10px;
+      border: none;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 14px;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-pdf { background: #b45309; color: #fff; }
+    .btn-pdf:hover { background: #92400e; }
+    .btn-clip { background: #1e293b; color: #e2e8f0; border: 1px solid var(--border); }
+    .samples {
+      margin-top: 14px;
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .chip {
+      background: var(--surface-2);
+      color: var(--accent);
+      border: 1px solid #334155;
+      border-radius: 999px;
+      padding: 4px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .chip:hover { border-color: var(--accent); }
+    .owner-card {
+      background: #0f1c2e;
+      border: 1px solid #1d4ed8;
+      border-radius: 12px;
+      padding: 16px 18px;
+      margin-bottom: 18px;
+    }
+    .owner-card h3 { margin: 0 0 10px; font-size: 16px; color: #93c5fd; }
+    .owner-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 8px 16px;
+      font-size: 14px;
+    }
+    .empty-ok {
+      background: rgba(34, 197, 94, 0.12);
+      border: 1px solid rgba(34, 197, 94, 0.4);
+      color: #bbf7d0;
+      padding: 18px;
+      border-radius: 12px;
+      font-size: 15px;
+    }
+    .viol-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      margin-bottom: 18px;
+    }
+    .viol-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+    .plate-tag {
+      background: var(--accent);
+      color: #0f172a;
+      padding: 4px 12px;
+      border-radius: 6px;
+      font-weight: 800;
+      font-size: 16px;
+    }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .badge-ok { background: rgba(34, 197, 94, 0.18); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.4); }
+    .badge-warn { background: rgba(245, 158, 11, 0.18); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 10px 16px;
+      font-size: 14px;
+      margin-bottom: 14px;
+    }
+    .meta-lbl { color: var(--muted); font-size: 12px; }
+    .meta-val { font-weight: 600; margin-top: 2px; }
+    .fine-val { color: #fbbf24; font-weight: 700; }
+    .viol-val { color: #f87171; font-weight: 700; }
+    .evidence-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .ev-box {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      text-align: center;
+    }
+    .ev-box div { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+    .ev-box img {
+      max-width: 100%;
+      max-height: 220px;
+      border-radius: 6px;
+      object-fit: contain;
+    }
+    .actions {
+      margin-top: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .hash-code {
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">🚦</div>
+      <div>
+        <h1>CỔNG TRA CỨU VI PHẠM GIAO THÔNG &amp; PHẠT NGUỘI</h1>
+        <p>Hệ thống Giám sát Giao thông Thông minh AI – Đồng bộ trực tiếp từ CSDL SQLite</p>
+      </div>
+    </div>
+    <div style="font-size: 12px; color: #94a3b8;">
+      API JSON: <code>/api/lookup?plate=...</code>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-label">Tổng hồ sơ vi phạm</div>
+        <div class="stat-val">{{ stats.total_active }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Đã xác nhận vi phạm</div>
+        <div class="stat-val" style="color: #4ade80;">{{ stats.confirmed }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Chờ kiểm tra thủ công</div>
+        <div class="stat-val" style="color: #fbbf24;">{{ stats.pending }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Phương tiện trong CSDL đăng ký</div>
+        <div class="stat-val" style="color: #c084fc;">{{ stats.registered_vehicles }}</div>
+      </div>
+    </section>
+
+    <section class="search-card">
+      <h2>Tra cứu phương tiện vi phạm theo biển số</h2>
+      <p>Nhập biển số xe (có thể nhập có hoặc không có dấu gạch nối/dấu chấm, ví dụ: <b>51F-123.45</b> hoặc <b>51F12345</b>).</p>
+      <form class="search-form" method="get" action="/">
+        <input
+          class="search-input"
+          type="text"
+          name="plate"
+          value="{{ query }}"
+          placeholder="Nhập biển số xe cần tra cứu..."
+          required
+        />
+        <button class="btn btn-primary" type="submit">🔍 Tra cứu ngay</button>
+      </form>
+      {% if stats.sample_plates %}
+      <div class="samples">
+        <span>Biển số ghi nhận gần đây:</span>
+        {% for sp in stats.sample_plates %}
+          <a class="chip" href="/?plate={{ sp | urlencode }}">{{ sp }}</a>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </section>
+
+    {% if query %}
+      {% if owner %}
+      <section class="owner-card">
+        <h3>👤 Thông tin phương tiện đăng ký (CSDL giả lập)</h3>
+        <div class="owner-grid">
+          <div><span class="meta-lbl">Biển số đăng ký:</span><div class="meta-val">{{ owner.plate_display }}</div></div>
+          <div><span class="meta-lbl">Chủ phương tiện:</span><div class="meta-val">{{ owner.owner_name }}</div></div>
+          <div><span class="meta-lbl">Nhãn hiệu / Màu sắc:</span><div class="meta-val">{{ owner.vehicle_brand or '---' }} ({{ owner.vehicle_color or '---' }})</div></div>
+          <div><span class="meta-lbl">Địa chỉ đăng ký:</span><div class="meta-val">{{ owner.address or '---' }}</div></div>
+        </div>
+      </section>
+      {% endif %}
+
+      {% if results %}
+        <h3 style="margin: 0 0 14px;">Tìm thấy {{ results | length }} hồ sơ vi phạm cho biển số <span style="color: var(--accent);">{{ query }}</span></h3>
+        {% for item in results %}
+        <article class="viol-card">
+          <div class="viol-head">
+            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+              <span class="plate-tag">{{ item.record.plate_number }}</span>
+              <span style="font-weight:700;">Hồ sơ #{{ item.record.id }} • {{ item.record.camera_id }}</span>
+            </div>
+            {% if 'CẦN KIỂM TRA' in item.record.verification_status %}
+              <span class="badge badge-warn">{{ item.record.verification_status }}</span>
+            {% else %}
+              <span class="badge badge-ok">{{ item.record.verification_status }}</span>
+            {% endif %}
+          </div>
+
+          <div class="meta-grid">
+            <div>
+              <div class="meta-lbl">Hành vi vi phạm</div>
+              <div class="meta-val viol-val">{{ item.record.violation_type }}</div>
+            </div>
+            <div>
+              <div class="meta-lbl">Thời gian ghi nhận</div>
+              <div class="meta-val">{{ item.record.timestamp }}</div>
+            </div>
+            <div>
+              <div class="meta-lbl">Loại xe &amp; Tốc độ</div>
+              <div class="meta-val">{{ item.record.vehicle_type }} • {{ "%.1f"|format(item.record.speed_kmh) }} km/h</div>
+            </div>
+            <div>
+              <div class="meta-lbl">Mức phạt tham khảo ({{ item.legal_clause }})</div>
+              <div class="meta-val fine-val">{{ item.fine_display }}</div>
+            </div>
+          </div>
+
+          <div style="font-size: 13px; color: #cbd5e1; margin-bottom: 10px;">
+            <b>Chi tiết phát hiện AI:</b> {{ item.record.trigger_reason or '---' }}
+          </div>
+
+          <div class="evidence-grid">
+            {% if item.image_url %}
+            <div class="ev-box">
+              <div>Ảnh toàn cảnh vi phạm</div>
+              <a href="{{ item.image_url }}" target="_blank"><img src="{{ item.image_url }}" alt="Ảnh vi phạm" /></a>
+            </div>
+            {% endif %}
+            {% if item.plate_crop_url %}
+            <div class="ev-box">
+              <div>Ảnh cắt biển số (ANPR)</div>
+              <a href="{{ item.plate_crop_url }}" target="_blank"><img src="{{ item.plate_crop_url }}" alt="Ảnh biển số" /></a>
+            </div>
+            {% endif %}
+            {% if item.timeline_url %}
+            <div class="ev-box">
+              <div>Diễn biến Trước - Trong - Sau</div>
+              <a href="{{ item.timeline_url }}" target="_blank"><img src="{{ item.timeline_url }}" alt="Timeline" /></a>
+            </div>
+            {% endif %}
+          </div>
+
+          <div class="actions">
+            <div class="hash-code">SHA-256: {{ item.record.evidence_hash or 'Chưa tạo' }}</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              {% if item.clip_url %}
+              <a class="btn btn-clip" href="{{ item.clip_url }}" target="_blank">🎬 Xem Clip MP4</a>
+              {% endif %}
+              <a class="btn btn-pdf" href="/api/ticket/{{ item.record.id }}/pdf" target="_blank">📄 Tải Biên bản PDF</a>
+            </div>
+          </div>
+        </article>
+        {% endfor %}
+      {% else %}
+        <div class="empty-ok">
+          ✅ Hiện tại không ghi nhận dữ liệu vi phạm phạt nguội nào khớp với biển số <b>{{ query }}</b>.
+        </div>
+      {% endif %}
+    {% endif %}
+  </main>
+</body>
+</html>

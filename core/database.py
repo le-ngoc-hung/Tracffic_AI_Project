@@ -625,3 +625,65 @@ class ViolationDatabase:
                 best_score = score
                 best_match = tariff
         return best_match
+
+    def lookup_violations_by_plate(self, plate_number: str, limit: int = 50) -> List[ViolationRecord]:
+        """
+        Look up non-cancelled violations matching a license plate (ignoring hyphens/dots/spaces).
+        Used by the citizen-facing traffic violation lookup portal.
+        """
+        target_key = normalize_plate_key(plate_number)
+        if not target_key:
+            return []
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, timestamp, camera_id, track_id, vehicle_type,
+                       plate_number, plate_conf, plate_status, vehicle_conf, sign_conf,
+                       speed_kmh, is_speed_calibrated, violation_type, verification_status,
+                       trigger_reason, model_version, config_snapshot,
+                       image_path, plate_crop_path, timeline_path, clip_path, evidence_hash
+                FROM violations
+                WHERE verification_status != 'BÁO NHẦM (ĐÃ HỦY)'
+                ORDER BY id DESC
+                LIMIT 1000
+                """
+            ).fetchall()
+        matched: List[ViolationRecord] = []
+        for r in rows:
+            rec = self._row_to_record(r)
+            if normalize_plate_key(rec.plate_number) == target_key:
+                matched.append(rec)
+                if len(matched) >= limit:
+                    break
+        return matched
+
+    def get_portal_summary_stats(self) -> dict:
+        """Return aggregate stats and sample readable plates for the lookup portal."""
+        with sqlite3.connect(self.db_path) as conn:
+            total_active = conn.execute(
+                "SELECT COUNT(*) FROM violations WHERE verification_status != 'BÁO NHẦM (ĐÃ HỦY)'"
+            ).fetchone()[0]
+            confirmed = conn.execute(
+                "SELECT COUNT(*) FROM violations WHERE verification_status IN ('TỰ ĐỘNG XÁC NHẬN', 'ĐÃ XÁC NHẬN THỦ CÔNG')"
+            ).fetchone()[0]
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM violations WHERE verification_status = 'CẦN KIỂM TRA THỦ CÔNG'"
+            ).fetchone()[0]
+            registered = conn.execute("SELECT COUNT(*) FROM vehicle_registry").fetchone()[0]
+            sample_rows = conn.execute(
+                """
+                SELECT DISTINCT plate_number
+                FROM violations
+                WHERE plate_number != 'KHÔNG ĐỌC ĐƯỢC'
+                  AND verification_status != 'BÁO NHẦM (ĐÃ HỦY)'
+                ORDER BY id DESC
+                LIMIT 6
+                """
+            ).fetchall()
+        return {
+            "total_active": int(total_active),
+            "confirmed": int(confirmed),
+            "pending": int(pending),
+            "registered_vehicles": int(registered),
+            "sample_plates": [r[0] for r in sample_rows],
+        }
