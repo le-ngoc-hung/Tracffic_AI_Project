@@ -102,7 +102,8 @@ def render_annotated_canvas(
 
         if v.track_id < 7000:
             if v.speed_kmh >= 3.0:
-                speed_tag = f" {v.speed_kmh:.0f}km/h"
+                prefix = "" if v.is_speed_calibrated else "~"
+                speed_tag = f" {prefix}{v.speed_kmh:.0f}km/h"
             else:
                 speed_tag = ""
             label = f"#{v.track_id} {v.vehicle_type}{speed_tag}"

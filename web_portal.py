@@ -3,8 +3,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 import os
+import re
+import subprocess
+from functools import lru_cache
 import tempfile
-import threading
+from concurrent.futures import Future
+from queue import SimpleQueue
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -24,13 +28,14 @@ jinja_env = Environment(
     autoescape=select_autoescape(["html", "xml"]),
 )
 
-_pdf_lock = threading.Lock()
 _qt_app = None
 
 
 def _ensure_qt_app():
     global _qt_app
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    # On Windows the native Qt plugin provides access to system fonts.
+    if os.name != "nt":
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
 
     app = QApplication.instance()
@@ -48,6 +53,44 @@ def _to_evidence_url(file_path: str) -> str:
         return ""
     rel = os.path.relpath(abs_path, VIOLATIONS_DIR).replace("\\", "/")
     return "/evidence/" + quote(rel)
+
+
+@lru_cache(maxsize=4)
+def _web_clip(path: str, modified_ns: int) -> bytes:
+    # Cache only the browser copy. The original is part of the evidence hash.
+    with tempfile.TemporaryDirectory() as folder:
+        output = os.path.join(folder, "preview.mp4")
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", path,
+             "-map", "0:v:0", "-c:v", "libx264", "-preset", "veryfast",
+             "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
+             "-movflags", "+faststart", output],
+            check=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        with open(output, "rb") as stream:
+            return stream.read()
+
+
+class PortalServer(ThreadingHTTPServer):
+    # Qt's font and printer objects must stay on the QApplication thread.
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.pdf_jobs = SimpleQueue()
+
+    def service_actions(self):
+        _qt_app.processEvents()
+        if self.pdf_jobs.empty():
+            return
+        result, rec, owner, tariff = self.pdf_jobs.get()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                path = os.path.join(folder, "ticket.pdf")
+                generate_violation_ticket_pdf(path, rec, owner=owner, tariff=tariff)
+                with open(path, "rb") as pdf:
+                    data = pdf.read()
+            result.set_result(data)
+        except Exception as exc:
+            result.set_exception(exc)
 
 
 class PortalRequestHandler(BaseHTTPRequestHandler):
@@ -88,6 +131,29 @@ class PortalRequestHandler(BaseHTTPRequestHandler):
                 }
             )
         return owner, items
+
+    def _send_clip(self, target: str) -> None:
+        try:
+            data = _web_clip(target, os.stat(target).st_mtime_ns)
+        except (OSError, subprocess.SubprocessError):
+            logger.exception("Cannot prepare video preview")
+            self._send_json(500, {"error": "Không thể tạo bản xem video. Kiểm tra FFmpeg và tệp gốc."})
+            return
+        size = len(data)
+        headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, no-cache"}
+        match = re.fullmatch(r"bytes=(\d{0,20})-(\d{0,20})", self.headers.get("Range", ""))
+        if not match or not any(match.groups()):
+            self._send_bytes(200, "video/mp4", data, headers)
+            return
+        first, last = match.groups()
+        start = int(first) if first else max(0, size - int(last))
+        end = min(size - 1, int(last)) if first and last else size - 1
+        if start > end:
+            headers["Content-Range"] = f"bytes */{size}"
+            self._send_bytes(416, "video/mp4", b"", headers)
+            return
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        self._send_bytes(206, "video/mp4", data[start:end + 1], headers)
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -173,17 +239,14 @@ class PortalRequestHandler(BaseHTTPRequestHandler):
                 rec = recs[0]
                 owner = self.db.lookup_vehicle_owner(rec.plate_number)
                 tariff = self.db.lookup_fine_tariff(rec.violation_type, rec.vehicle_type)
-                with _pdf_lock:
-                    _ensure_qt_app()
-                    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-                        tmp_path = tmp.name
-                    try:
-                        generate_violation_ticket_pdf(tmp_path, rec, owner=owner, tariff=tariff)
-                        with open(tmp_path, "rb") as f:
-                            pdf_bytes = f.read()
-                    finally:
-                        if os.path.exists(tmp_path):
-                            os.remove(tmp_path)
+                result = Future()
+                self.server.pdf_jobs.put((result, rec, owner, tariff))
+                try:
+                    pdf_bytes = result.result(timeout=30)
+                except Exception:
+                    logger.exception("PDF generation failed")
+                    self._send_json(500, {"error": "Không thể tạo giấy phạt."})
+                    return
                 filename = f"giay_phat_{rec.id}.pdf"
                 self._send_bytes(
                     HTTPStatus.OK,
@@ -199,6 +262,9 @@ class PortalRequestHandler(BaseHTTPRequestHandler):
             if not target.startswith(VIOLATIONS_DIR + os.sep) or not os.path.isfile(target):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Không tìm thấy tệp bằng chứng."})
                 return
+            if target.lower().endswith(".mp4"):
+                self._send_clip(target)
+                return
             mime, _ = mimetypes.guess_type(target)
             with open(target, "rb") as f:
                 data = f.read()
@@ -209,11 +275,12 @@ class PortalRequestHandler(BaseHTTPRequestHandler):
 
 
 def run_portal(host: str = "127.0.0.1", port: int = 8000) -> None:
-    _ensure_qt_app()
-    server = ThreadingHTTPServer((host, port), PortalRequestHandler)
+    global _qt_app
+    _qt_app = _ensure_qt_app()
+    server = PortalServer((host, port), PortalRequestHandler)
     print(f"[WebPortal] Cong Tra Cuu Phat Nguoi dang chay tai: http://{host}:{port}")
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.1)
     except KeyboardInterrupt:
         print("\n[WebPortal] Dang dung server...")
         server.server_close()

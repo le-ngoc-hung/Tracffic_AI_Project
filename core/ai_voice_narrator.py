@@ -4,7 +4,7 @@ Module AI Google Studio (Gemini) đọc và thuyết minh lỗi vi phạm giao t
     "xe '<loại xe>' biển số <biển số> <lỗi của xe đó>"
 Hỗ trợ:
   - Chuẩn hóa câu đọc tự nhiên qua Gemini API (Google AI Studio key).
-  - Tạo giọng đọc AI tiếng Việt qua Gemini TTS (chuyển PCM -> WAV phát trực tiếp bằng winsound).
+  - Tạo giọng đọc AI tiếng Việt qua Gemini TTS (chuyển PCM -> WAV phát trực tiếp bằng WinMM).
   - Fallback ngoại tuyến an toàn nếu mất mạng / quá hạn mức API.
   - Worker chạy trên QThread nền để không gây đơ hoặc giật kích thước giao diện PyQt6.
 """
@@ -21,6 +21,7 @@ import queue
 import re
 import subprocess
 import tempfile
+from threading import Event
 import time
 import wave
 from dataclasses import asdict, dataclass
@@ -31,7 +32,20 @@ import numpy as np
 import requests
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from core.database import ViolationRecord
+from core.database import LiveAlert, ViolationRecord
+
+
+def live_phrase(alert, language):
+    for prefix, key, vi, en in (
+        ("Qua toc do", "speed", "Phát hiện xe quá tốc độ", "Speeding detected"),
+        ("Dung do", "parking", "Phát hiện xe dừng đỗ trái phép", "Illegal parking detected"),
+        ("Cam xe tai", "truck", "Phát hiện xe tải vào đường cấm", "Truck in restricted zone"),
+        ("Cam re trai", "left", "Phát hiện xe rẽ trái tại nơi cấm rẽ", "Illegal left turn detected"),
+        ("Di nguoc chieu", "wrongway", "Phát hiện xe đi ngược chiều", "Wrong way driving detected"),
+    ):
+        if alert.violation_type.startswith(prefix):
+            return key, en if language == "en" else vi
+    return None, alert.violation_type
 from core.logger import get_app_logger
 
 logger = get_app_logger("ai_narrator")
@@ -332,7 +346,7 @@ def change_wav_speed(wav_bytes: bytes, speed: float) -> bytes:
 
 
 def pcm_l16_to_wav_bytes(pcm_bytes: bytes, mime_type: str) -> bytes:
-    """Đóng gói audio/L16 PCM từ Gemini TTS thành bytes WAV chuẩn để phát qua winsound."""
+    """Đóng gói audio/L16 PCM từ Gemini TTS thành bytes WAV chuẩn để phát qua WinMM."""
     if mime_type and "wav" in mime_type.lower() and pcm_bytes[:4] == b"RIFF":
         return pcm_bytes
 
@@ -563,30 +577,40 @@ class ViolationNarrator:
             return None
 
     @staticmethod
-    def _play_mp3_winmm(mp3_bytes: bytes, speech_rate: float = 1.0) -> bool:
-        """Phát MP3 bằng winmm.dll tích hợp sẵn của Windows, hỗ trợ tăng/giảm tốc độ đọc."""
+    def _play_winmm(data: bytes, cancelled: Event, speech_rate: float = 1.0, wav=False) -> bool:
+        """Play asynchronously so a camera change can interrupt either format."""
         tmp_path = ""
+        opened = False
         alias = f"traffic_tts_{int(time.time() * 1000) % 100000}"
         try:
-            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
-                tf.write(mp3_bytes)
+            with tempfile.NamedTemporaryFile(suffix=".wav" if wav else ".mp3", delete=False) as tf:
+                tf.write(data)
                 tmp_path = tf.name
 
             winmm = ctypes.windll.winmm
             buf = ctypes.create_unicode_buffer(256)
-            err = winmm.mciSendStringW(f'open "{tmp_path}" type mpegvideo alias {alias}', buf, 255, 0)
+            kind = "waveaudio" if wav else "mpegvideo"
+            err = winmm.mciSendStringW(f'open "{tmp_path}" type {kind} alias {alias}', buf, 255, 0)
             if err != 0:
                 return False
-
-            mci_speed = max(750, min(2000, int(round(float(speech_rate) * 1000.0))))
-            winmm.mciSendStringW(f"set {alias} speed {mci_speed}", buf, 255, 0)
-            play_err = winmm.mciSendStringW(f"play {alias} wait", buf, 255, 0)
-            winmm.mciSendStringW(f"close {alias}", None, 0, 0)
-            return play_err == 0
+            opened = True
+            if not wav:
+                mci_speed = max(750, min(2000, int(round(float(speech_rate) * 1000.0))))
+                winmm.mciSendStringW(f"set {alias} speed {mci_speed}", buf, 255, 0)
+            if cancelled.is_set() or winmm.mciSendStringW(f"play {alias}", buf, 255, 0):
+                return False
+            while not cancelled.wait(0.03):
+                if winmm.mciSendStringW(f"status {alias} mode", buf, 255, 0):
+                    return False
+                if buf.value.lower() != "playing":
+                    return True
+            return False
         except Exception as exc:
-            logger.warning("Lỗi phát MP3 qua winmm: %s", exc)
+            logger.warning("Lỗi phát audio qua winmm: %s", exc)
             return False
         finally:
+            if opened:
+                winmm.mciSendStringW(f"close {alias}", None, 0, 0)
             if tmp_path and os.path.exists(tmp_path):
                 try:
                     os.remove(tmp_path)
@@ -600,25 +624,29 @@ class ViolationNarrator:
         speech_rate: float = 1.0,
         voice_language: str = "vi",
         mp3_bytes: Optional[bytes] = None,
+        cancelled: Optional[Event] = None,
     ) -> str:
         """
         Thứ tự ưu tiên phát âm thanh:
-          1. Gemini TTS WAV (qua winsound + tăng tốc OLA)
+          1. Gemini TTS WAV (qua WinMM + tăng tốc OLA)
           2. Google TTS MP3 chuẩn tiếng Việt/Anh (qua winmm + set speed)
           3. Windows SAPI (CHỈ khi Windows có cài sẵn voice đúng ngôn ngữ VI/EN)
         """
+        cancelled = cancelled or Event()
+        if cancelled.is_set():
+            return "cancelled"
         if wav_bytes:
             try:
-                import winsound
-
                 adjusted_wav = change_wav_speed(wav_bytes, speech_rate)
-                winsound.PlaySound(adjusted_wav, winsound.SND_MEMORY)
-                return "gemini_tts"
+                if ViolationNarrator._play_winmm(adjusted_wav, cancelled, wav=True):
+                    return "gemini_tts"
             except Exception as exc:
-                logger.warning("Không phát được WAV qua winsound (%s).", exc)
+                logger.warning("Không phát được WAV qua WinMM (%s).", exc)
 
-        if mp3_bytes and ViolationNarrator._play_mp3_winmm(mp3_bytes, speech_rate=speech_rate):
+        if mp3_bytes and ViolationNarrator._play_winmm(mp3_bytes, cancelled, speech_rate):
             return f"google_tts_{voice_language}"
+        if cancelled.is_set():
+            return "cancelled"
 
         # Tier 3: Windows SAPI offline — chỉ dùng nếu có giọng đúng ngôn ngữ (tránh giọng EN đọc tiếng Việt)
         lang = "en" if str(voice_language).lower() == "en" else "vi"
@@ -637,14 +665,17 @@ class ViolationNarrator:
                 "$s.Speak($t)"
             )
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = subprocess.run(
+            with subprocess.Popen(
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
-                timeout=12,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 creationflags=creationflags,
-                check=False,
-            )
+            ) as proc:
+                deadline = time.monotonic() + 12
+                while proc.poll() is None:
+                    if cancelled.wait(0.03) or time.monotonic() >= deadline:
+                        proc.terminate()
+                        return "cancelled" if cancelled.is_set() else "text_only"
             if proc.returncode == 0:
                 return "windows_sapi"
             logger.warning(
@@ -707,15 +738,31 @@ def verify_gemini_api_key(api_key: str, lang: str = "vi", timeout_sec: float = 6
 class ViolationVoiceWorker(QThread):
     """QThread đọc lỗi vi phạm tuần tự ở nền, không làm đơ UI hay gián đoạn video."""
 
-    narration_ready = pyqtSignal(str, str)  # (câu đọc, phương thức phát/nguồn)
+    narration_ready = pyqtSignal(str, str, object)
 
     def __init__(self, settings: Optional[AISettings] = None, parent=None):
         super().__init__(parent)
         self.settings = settings or load_ai_settings()
         self.narrator = ViolationNarrator(self.settings)
-        self._queue: queue.Queue[Tuple[ViolationRecord, bool]] = queue.Queue()
+        self._queue: queue.Queue[Tuple[ViolationRecord | LiveAlert, bool, Event]] = queue.Queue()
+        self._camera_id = None
+        self._cancelled = Event()
         self._running = True
         self._last_spoken_at: Dict[Tuple[str, int, str], float] = {}
+
+    def select_camera(self, cam_key: str) -> None:
+        camera_id = f"CAM {cam_key}"
+        if camera_id == self._camera_id:
+            return
+        self._camera_id = camera_id
+        self._cancelled.set()
+        self._cancelled = Event()
+        self._last_spoken_at.clear()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
 
     def update_settings(self, new_settings: AISettings) -> None:
         old_key = (self.settings.google_ai_api_key or "").strip() if self.settings else ""
@@ -740,8 +787,8 @@ class ViolationVoiceWorker(QThread):
             self.narrator._tts_429_until = 0.0
             save_ai_settings(self.settings)
 
-    def enqueue(self, record: ViolationRecord, force: bool = False) -> None:
-        if not self._running:
+    def enqueue(self, record: ViolationRecord | LiveAlert, force: bool = False) -> None:
+        if not self._running or record.camera_id != self._camera_id:
             return
         if not force and not self.settings.voice_enabled:
             return
@@ -759,37 +806,60 @@ class ViolationVoiceWorker(QThread):
                 self._queue.get_nowait()
             except queue.Empty:
                 break
-        self._queue.put((record, force))
+        self._queue.put((record, force, self._cancelled))
 
     def stop(self) -> None:
         self._running = False
+        self._cancelled.set()
         self.wait(1500)
 
     def run(self) -> None:
         while self._running:
             try:
-                record, force = self._queue.get(timeout=0.3)
+                record, force, cancelled = self._queue.get(timeout=0.3)
             except queue.Empty:
                 continue
 
             if not self._running:
                 break
-            if not force and not self.settings.voice_enabled:
+            if cancelled.is_set() or (not force and not self.settings.voice_enabled):
                 continue
 
-            sentence, text_src = self.narrator.generate_sentence(record)
-            self.narration_ready.emit(sentence, text_src)
+            live = isinstance(record, LiveAlert)
+            mp3_bytes = None
+            if live:
+                lang = "en" if self.settings.voice_language == "en" else "vi"
+                key, sentence = live_phrase(record, lang)
+                text_src = "local"
+                if key:
+                    try:
+                        mp3_bytes = (Path(__file__).resolve().parents[1] / "assets" / "alerts" / f"{lang}_{key}.mp3").read_bytes()
+                    except OSError:
+                        logger.warning("Missing audio for %s", key)
+            else:
+                sentence, text_src = self.narrator.generate_sentence(record)
+            if cancelled.is_set():
+                continue
+            self.narration_ready.emit(sentence, text_src, cancelled)
 
             if self._running and (force or self.settings.voice_enabled):
-                wav_bytes = self.narrator.synthesize_wav(sentence)
-                mp3_bytes = None if wav_bytes else self.narrator.synthesize_google_translate_mp3(sentence)
+                wav_bytes = None if mp3_bytes else self.narrator.synthesize_wav(sentence)
+                if cancelled.is_set():
+                    continue
+                if not wav_bytes and not mp3_bytes:
+                    mp3_bytes = self.narrator.synthesize_google_translate_mp3(sentence)
+                if cancelled.is_set():
+                    continue
                 audio_src = self.narrator.play_audio(
                     wav_bytes,
                     sentence,
                     speech_rate=float(getattr(self.settings, "speech_rate", 1.0)),
                     voice_language=str(getattr(self.settings, "voice_language", "vi")),
                     mp3_bytes=mp3_bytes,
+                    cancelled=cancelled,
                 )
+                if cancelled.is_set():
+                    continue
                 logger.info(
                     "Đã đọc lỗi [%s/%s | %.2fx | %s]: %s",
                     text_src,

@@ -1,3 +1,6 @@
+from copy import copy
+from datetime import datetime
+from functools import partial
 from collections import deque
 from dataclasses import dataclass, field
 import json
@@ -8,7 +11,7 @@ import numpy as np
 
 from core.config_manager import CameraConfig
 from core.database import ViolationDatabase, ViolationRecord
-from core.detector import DetectedSign, DetectedVehicle
+from core.detector import DetectedSign, DetectedVehicle, compute_iou
 from core.logger import get_app_logger
 from core.plate_anpr import LicensePlateANPR
 
@@ -73,6 +76,7 @@ class TrafficAnalyticsEngine:
         db: ViolationDatabase,
         fps: float = 30.0,
     ):
+        self.submit_evidence = None
         self.config = cam_config
         self.anpr = anpr
         self.db = db
@@ -110,7 +114,13 @@ class TrafficAnalyticsEngine:
         self.wrong_way_streaks: Dict[int, int] = {}
         self.no_truck_streaks: Dict[int, int] = {}
         self.left_turn_streaks: Dict[int, int] = {}
-        self.stationary_streaks: Dict[int, int] = {}
+        self.stationary_since = {}
+        self._last_seen = set()
+        self._last_sign = {}
+        self._sign_hits = {}
+        self._sign_misses = {}
+        self._confirmed = {}
+        self._instant_speed = {}
 
         # Sign multi-frame confirmation
         self.sign_confirm_count: int = 0
@@ -132,43 +142,54 @@ class TrafficAnalyticsEngine:
         self.new_violations: List[ViolationRecord] = []
 
     def update_signs(self, signs: List[DetectedSign]) -> None:
-        """Requires multi-frame or above-threshold sign detection to confirm P.106a, P.123a, and P.130/P.131 rules."""
-        for s in signs:
-            code = s.sign_code.upper()
-            if ("106" in code or "P.106A" in code) and s.conf >= 0.18:
-                self.sign_confirm_count += 1
-                self.max_sign_conf = max(self.max_sign_conf, s.conf)
-                if s not in self.active_signs:
-                    self.active_signs.append(s)
-                if self.sign_confirm_count >= 1 or s.conf >= self.config.min_sign_conf:
-                    self.rule_no_truck_detected = True
-
-            # Support all Vietnamese No-Left-Turn codes (P.123a, P.103c, P.124c, P.137)
-            if (
-                any(k in code for k in ("123A", "123", "103C", "124C", "137", "P.123", "P.103C"))
-                and s.conf >= 0.15
-            ):
-                if s not in self.active_signs:
-                    self.active_signs.append(s)
-                self.rule_no_left_turn_detected = True
-
-            # Support all Vietnamese No-Stopping / No-Parking codes (P.130, P.131a, P.131b, P.131c)
-            if (
-                any(k in code for k in ("130", "131", "P.130", "P.131"))
-                and s.conf >= 0.15
-            ):
-                if s not in self.active_signs:
-                    self.active_signs.append(s)
-                self.rule_no_parking_detected = True
+        """Count once per scan, even when both full frame and crop see a sign."""
+        groups = {
+            "truck": {"106", "106A"},
+            "left": {"123", "123A", "103C", "124C", "137"},
+            "park": {"130", "131", "131A", "131B", "131C"},
+        }
+        for key, codes in groups.items():
+            best = max((s for s in signs if
+                        s.sign_code.upper().strip().replace(".", "").removeprefix("P") in codes
+                        and s.conf >= min(0.18, self.config.min_sign_conf)),
+                       key=lambda s: s.conf, default=None)
+            previous = self._last_sign.get(key)
+            same_place = best is not None and previous is not None and compute_iou(
+                (previous.x1, previous.y1, previous.x2, previous.y2),
+                (best.x1, best.y1, best.x2, best.y2)
+            ) >= 0.5
+            # A weaker reading may sustain an already confirmed fixed sign.
+            if best is None or (best.conf < self.config.min_sign_conf
+                                and not (same_place and key in self._confirmed)):
+                self._sign_hits[key] = 0
+                self._sign_misses[key] = self._sign_misses.get(key, 0) + 1
+                if self._sign_misses[key] >= 2:
+                    self._confirmed.pop(key, None)
+                continue
+            if not same_place:
+                self._sign_hits[key] = 0
+                self._confirmed.pop(key, None)
+            self._last_sign[key] = best
+            self._sign_misses[key] = 0
+            self._sign_hits[key] = self._sign_hits.get(key, 0) + 1
+            if self._sign_hits[key] >= 2 or key in self._confirmed:
+                self._confirmed[key] = best
+        self.active_signs = list(self._confirmed.values())
+        self.rule_no_truck_detected = "truck" in self._confirmed
+        self.rule_no_left_turn_detected = "left" in self._confirmed
+        self.rule_no_parking_detected = "park" in self._confirmed
+        self.sign_confirm_count = self._sign_hits["truck"]
+        self.max_sign_conf = self._confirmed["truck"].conf if self.rule_no_truck_detected else 0.0
 
     def _estimate_speed_kmh(
         self, track_id: int, history: Deque[Tuple[int, int, int, int, float, float]]
     ) -> Tuple[float, bool]:
         """
         Computes vehicle speed in km/h using real frame timestamps (supports variable FPS RTSP).
-        Uses Homography projection to road meters when calibrated; otherwise uses
+        Uses preset road geometry even before verification. Falls back to a
         perspective-compensated pixel approximation.
         """
+        self._instant_speed[track_id] = 0.0
         if len(history) < 2:
             return 0.0, self.config.is_speed_calibrated
 
@@ -201,7 +222,7 @@ class TrafficAnalyticsEngine:
         if df <= 0:
             return self.smoothed_speeds.get(track_id, 0.0), self.config.is_speed_calibrated
 
-        dt = max(t_now - t_old, df / self.fps)
+        dt = t_now - t_old if t_now > t_old else df / self.fps
         if dt < 0.06:
             return self.smoothed_speeds.get(track_id, 0.0), self.config.is_speed_calibrated
 
@@ -211,12 +232,15 @@ class TrafficAnalyticsEngine:
             prev = self.smoothed_speeds.get(track_id, 0.0)
             smoothed = 0.5 * prev
             self.smoothed_speeds[track_id] = smoothed
-            return smoothed, self.config.is_speed_calibrated
+            return smoothed, False
 
         meters = 0.0
         used_homography = False
 
-        if self.config.is_speed_calibrated and self._homography_matrix is not None:
+        if self._homography_matrix is not None and all(
+            cv2.pointPolygonTest(np.asarray(self.config.calibration_quad, np.float32), point, False) >= 0
+            for point in ((x_old, by_old), (x_now, by_now))
+        ):
             pts = np.array([[[float(x_old), float(by_old)], [float(x_now), float(by_now)]]], dtype=np.float32)
             projected = cv2.perspectiveTransform(pts, self._homography_matrix)[0]
             hm_dist = float(np.hypot(projected[1][0] - projected[0][0], projected[1][1] - projected[0][1]))
@@ -235,6 +259,12 @@ class TrafficAnalyticsEngine:
 
         raw_kmh = (meters / dt) * 3.6
         raw_kmh = float(np.clip(raw_kmh, 0.0, 120.0))
+        # A single jump (e.g. an occlusion) can affect several overlapping
+        # speed windows. Require distributed motion before using one as evidence.
+        window = [p for p in history if p[0] >= f_old]
+        steps = np.diff([(p[1], p[3]) for p in window], axis=0)
+        if len(steps) >= 2 and np.linalg.norm(steps, axis=1).max() <= 0.75 * pixel_move:
+            self._instant_speed[track_id] = raw_kmh
         prev_speed = self.smoothed_speeds.get(track_id, raw_kmh)
         # Smooth EMA (75% history, 25% instant) for jitter-free real-time readout
         smoothed = 0.75 * prev_speed + 0.25 * raw_kmh
@@ -311,16 +341,22 @@ class TrafficAnalyticsEngine:
 
         # Phải đang chuyển động thực sự (quãng đường >= 22px và vận tốc >= 6.5 km/h nếu đã có vận tốc)
         if total_disp < 22.0 or (cur_speed > 0 and cur_speed < 6.5):
-            self.wrong_way_streaks[track_id] = max(0, self.wrong_way_streaks.get(track_id, 0) - 1)
+            self.wrong_way_streaks[track_id] = 0
             return False
 
         # Phải di chuyển chủ đạo dọc theo trục đường (|dy| >= 20px và |dy| >= |dx| * 1.10)
         # Loại trừ hoàn toàn xe cắt ngang ngã tư, xe chuyển hướng hoặc tạt đầu
         if abs(dy) < 20.0 or abs(dy) < abs(dx) * 1.10:
-            self.wrong_way_streaks[track_id] = max(0, self.wrong_way_streaks.get(track_id, 0) - 1)
+            self.wrong_way_streaks[track_id] = 0
             return False
 
         # 2. Vị trí so với vạch phân làn (nếu là đường 2 chiều)
+        if mode in ("URBAN_2WAY", "HIGHWAY_2WAY"):
+            # Do not extrapolate a lane boundary across an unmarked intersection.
+            top, bottom = sorted(pt[1] for pt in self.config.divider_line[:2])
+            if not (top <= y_now <= bottom and top <= y_old <= bottom):
+                self.wrong_way_streaks[track_id] = 0
+                return False
         delta_x, _ = self._get_divider_side_and_dist(x_now, y_now)
         margin = 18.0  # Dải đệm an toàn quanh vạch phân làn (pixel)
 
@@ -357,7 +393,7 @@ class TrafficAnalyticsEngine:
         if is_wrong:
             self.wrong_way_streaks[track_id] = self.wrong_way_streaks.get(track_id, 0) + 1
         else:
-            self.wrong_way_streaks[track_id] = max(0, self.wrong_way_streaks.get(track_id, 0) - 1)
+            self.wrong_way_streaks[track_id] = 0
 
         return self.wrong_way_streaks.get(track_id, 0) >= self.config.min_violation_frames
 
@@ -367,10 +403,11 @@ class TrafficAnalyticsEngine:
         """
         Detects genuine left turn maneuvers based on trajectory vector heading deflection:
         Converts screen coords to Cartesian (Y up) so that any left turn (counter-clockwise)
-        has angle in [+35 deg, +140 deg], regardless of approach angle.
+        has angle in [+50 deg, +135 deg], regardless of approach angle.
         Distinguishes genuine left turns from vehicles travelling straight along diagonal or horizontal roads.
         """
         if len(history) < 8:
+            self.left_turn_streaks[track_id] = 0
             return False
 
         hist_list = list(history)
@@ -380,6 +417,13 @@ class TrafficAnalyticsEngine:
         p_mid2 = (float(hist_list[(2 * n) // 3][1]), float(hist_list[(2 * n) // 3][2]))
         p_end = (float(hist_list[-1][1]), float(hist_list[-1][2]))
 
+        # A vehicle entering from another road may have completed its turn
+        # before it reached the area covered by the sign.
+        zone = np.asarray(self.config.roi_polygon, dtype=np.int32)
+        if any(cv2.pointPolygonTest(zone, point, False) < 0 for point in (p_start, p_mid1, p_mid2)):
+            self.left_turn_streaks[track_id] = 0
+            return False
+
         v_in = (p_mid1[0] - p_start[0], p_mid1[1] - p_start[1])
         v_out = (p_end[0] - p_mid2[0], p_end[1] - p_mid2[1])
 
@@ -388,6 +432,7 @@ class TrafficAnalyticsEngine:
 
         # Must have significant displacement along both entry and exit segments
         if len_in < 10.0 or len_out < 10.0:
+            self.left_turn_streaks[track_id] = 0
             return False
 
         # Convert to standard Cartesian coordinates (Y points UP) for consistent vehicle-relative turning angle
@@ -399,14 +444,14 @@ class TrafficAnalyticsEngine:
         dot = u_in[0] * u_out[0] + u_in[1] * u_out[1]
         angle_deg = float(np.degrees(np.arctan2(cross, dot)))
 
-        is_turning = (35.0 <= angle_deg <= 140.0)
+        is_turning = (50.0 <= angle_deg <= 135.0)
 
         if is_turning:
             self.left_turn_streaks[track_id] = self.left_turn_streaks.get(track_id, 0) + 1
         else:
-            self.left_turn_streaks[track_id] = max(0, self.left_turn_streaks.get(track_id, 0) - 1)
+            self.left_turn_streaks[track_id] = 0
 
-        return self.left_turn_streaks.get(track_id, 0) >= 2
+        return self.left_turn_streaks.get(track_id, 0) >= self.config.min_violation_frames
 
     def _cleanup_stale_tracks(self) -> None:
         """Removes tracks not seen for MAX_TRACK_AGE_FRAMES to bound memory usage."""
@@ -417,11 +462,18 @@ class TrafficAnalyticsEngine:
         ]
         for tid in stale_ids:
             self.track_history.pop(tid, None)
+            self.stationary_since.pop(tid, None)
+            self._instant_speed.pop(tid, None)
             self.smoothed_speeds.pop(tid, None)
             self.overspeed_streaks.pop(tid, None)
             self.wrong_way_streaks.pop(tid, None)
             self.no_truck_streaks.pop(tid, None)
             self.left_turn_streaks.pop(tid, None)
+
+    def _reset_evidence(self, tid):
+        for mapping in (self.no_truck_streaks, self.left_turn_streaks,
+                        self.overspeed_streaks, self.wrong_way_streaks, self.stationary_since):
+            mapping.pop(tid, None)
 
     def process_detections(
         self,
@@ -445,21 +497,30 @@ class TrafficAnalyticsEngine:
         l_p2 = (float(line_pts[1][0]), float(line_pts[1][1]))
 
         enriched_list: List[EnrichedVehicle] = []
-        vehicles_in_roi = 0
+        # Different class heads sometimes return the same physical box twice.
+        unique = []
+        for candidate in sorted(vehicles, key=lambda v: v.conf, reverse=True):
+            if any(compute_iou((candidate.x1, candidate.y1, candidate.x2, candidate.y2),
+                               (other.x1, other.y1, other.x2, other.y2)) >= 0.88
+                   for other in unique):
+                continue
+            unique.append(candidate)
+        vehicles = unique
+        inside = [cv2.pointPolygonTest(roi_poly, (float(v.cx), float(v.cy)), False) >= 0
+                  for v in vehicles]
+        vehicles_in_roi = sum(inside)
+        congested = vehicles_in_roi >= self.config.congestion_threshold
         active_speeds: List[float] = []
-
         no_truck_active = self.config.enable_no_truck_rule and self.rule_no_truck_detected
-        no_left_turn_active = (
-            getattr(self.config, "enable_no_left_turn_rule", False)
-            and self.rule_no_left_turn_detected
-        )
+        no_left_turn_active = self.config.enable_no_left_turn_rule and self.rule_no_left_turn_detected
+        parking_zone = self.config.enable_illegal_parking_rule or self.rule_no_parking_detected
 
-        for v in vehicles:
+        seen = {v.track_id for v in vehicles if v.track_id < 7000}
+        for tid in self._last_seen - seen:
+            self._reset_evidence(tid)
+        self._last_seen = seen
+        for v, in_roi in zip(vehicles, inside):
             tid = v.track_id
-            in_roi = cv2.pointPolygonTest(roi_poly, (float(v.cx), float(v.cy)), False) >= 0
-            if in_roi:
-                vehicles_in_roi += 1
-
             speed_kmh = 0.0
             is_calibrated = self.config.is_speed_calibrated
             direction_str = ""
@@ -470,6 +531,10 @@ class TrafficAnalyticsEngine:
                     self.track_history[tid] = deque(maxlen=24)
                 hist = self.track_history[tid]
 
+                if hist and not 0 < current_ts - hist[-1][5] <= max(0.5, 3 / self.fps):
+                    self._reset_evidence(tid)
+                    hist.clear()
+                    self.smoothed_speeds.pop(tid, None)
                 prev_pt: Optional[Tuple[float, float]] = None
                 if len(hist) > 0:
                     prev_pt = (float(hist[-1][1]), float(hist[-1][2]))
@@ -501,18 +566,31 @@ class TrafficAnalyticsEngine:
                     self.counted_ids.add(tid)
                     self.counts[v.vehicle_type] = self.counts.get(v.vehicle_type, 0) + 1
 
-                # 3. Multi-frame Violation Evaluation (Decoupled from single-frame detection)
-                if v.vehicle_type == "Truck" and in_roi:
+                # Evidence must be continuous and belong to this zone.
+                reliable = in_roi and v.conf >= self.config.min_vehicle_conf
+                eligible = reliable and mean_veh_conf >= self.config.min_vehicle_conf
+
+                if reliable and v.vehicle_type == "Truck":
                     self.no_truck_streaks[tid] = self.no_truck_streaks.get(tid, 0) + 1
+                else:
+                    self.no_truck_streaks.pop(tid, None)
 
-                if in_roi and obs_count >= 2:
-                    total_disp = float(np.hypot(hist[-1][1] - hist[0][1], hist[-1][2] - hist[0][2]))
-                    if total_disp < 6.0:
-                        self.stationary_streaks[tid] = self.stationary_streaks.get(tid, 0) + 1
+                # Anchor to the first ground contact, so slow creeping cannot accumulate.
+                stopped_sec = 0.0
+                if reliable and parking_zone and not congested:
+                    x, y, since = self.stationary_since.setdefault(tid, (v.cx, v.y2, current_ts))
+                    if np.hypot(v.cx - x, v.y2 - y) > 6:
+                        self.stationary_since[tid] = (v.cx, v.y2, current_ts)
                     else:
-                        self.stationary_streaks[tid] = 0
+                        stopped_sec = current_ts - since
+                else:
+                    self.stationary_since.pop(tid, None)
 
-                if tid not in self.violation_ids and obs_count >= self.config.min_observation_frames and (in_roi or crossed):
+                if not no_left_turn_active:
+                    self.left_turn_streaks.pop(tid, None)
+                if not eligible:
+                    self._reset_evidence(tid)
+                if tid not in self.violation_ids and obs_count >= self.config.min_observation_frames and eligible:
                     violation_reason: Optional[str] = None
                     trigger_detail: str = ""
 
@@ -531,10 +609,10 @@ class TrafficAnalyticsEngine:
 
                     # Rule B: Forbidden Left Turn Sign (P.123a / P.137)
                     elif in_roi and no_left_turn_active and self._check_turning_left(tid, hist):
-                        violation_reason = "Cam re trai (P.123a)"
+                        violation_reason = f"Cam re trai ({self._confirmed['left'].sign_code})"
                         trigger_detail = (
                             f"Quy dao re trai tai giao lo ({self.left_turn_streaks.get(tid, 0)} chu ky); "
-                            f"Sign P.123a/P.137; Veh conf={mean_veh_conf:.2f}"
+                            f"Sign {self._confirmed['left'].sign_code}; Veh conf={mean_veh_conf:.2f}"
                         )
 
                     # Rule C: Wrong-Way Driving - requires >= min_violation_frames consecutive wrong-way steps
@@ -547,7 +625,8 @@ class TrafficAnalyticsEngine:
                         )
 
                     # Rule D: Overspeeding - requires >= min_violation_frames consecutive overspeed steps
-                    elif in_roi and self.config.enable_speed_rule and speed_kmh > self.config.speed_limit_kmh:
+                    elif (self.config.enable_speed_rule and speed_kmh > self.config.speed_limit_kmh
+                          and self._instant_speed.get(tid, 0) > self.config.speed_limit_kmh):
                         self.overspeed_streaks[tid] = self.overspeed_streaks.get(tid, 0) + 1
                         if self.overspeed_streaks[tid] >= self.config.min_violation_frames:
                             est_str = "" if is_calibrated else " ~Uoc tinh"
@@ -558,113 +637,37 @@ class TrafficAnalyticsEngine:
                                 f"calibrated={is_calibrated}); Veh conf={mean_veh_conf:.2f}"
                             )
 
-                    # Rule D: Illegal Parking / Stationary in No-Parking ROI
-                    elif (
-                        in_roi
-                        and (self.rule_no_parking_detected or getattr(self.config, "enable_illegal_parking_rule", False))
-                        and self.traffic_status == "NORMAL"
-                        and self.stationary_streaks.get(tid, 0) >= 6
-                    ):
+                    # This is a demo dwell threshold, not a legal parking duration.
+                    elif stopped_sec >= self.config.parking_min_seconds:
                         violation_reason = "Dung do trai phep"
+                        zone = self._confirmed["park"].sign_code if self.rule_no_parking_detected else "ROI cau hinh"
                         trigger_detail = (
-                            f"Dung do bat dong trong ROI {self.stationary_streaks[tid]} chu ky lien tiep "
-                            f"(dich chuyen < 6px); Sign P.130/P.131; Veh conf={mean_veh_conf:.2f}"
+                            f"Dung trong {zone} {stopped_sec:.1f}s; dich chuyen <= 6px; "
+                            f"Veh conf={mean_veh_conf:.2f}"
                         )
                     else:
-                        self.overspeed_streaks[tid] = max(0, self.overspeed_streaks.get(tid, 0) - 1)
+                        self.overspeed_streaks[tid] = 0
 
                     if violation_reason is not None:
                         self.violation_ids.add(tid)
-                        anpr_res = self.anpr.recognize_plate(
-                            raw_frame=raw_frame,
-                            box_canvas=(v.x1, v.y1, v.x2, v.y2),
-                            canvas_size=(canvas_frame.shape[1], canvas_frame.shape[0]),
-                            cam_key=self.config.cam_key,
-                            track_id=tid,
-                            vehicle_type=v.vehicle_type,
-                            min_plate_conf=self.config.min_plate_conf,
+                        # Snapshot the trigger before the tracker advances or changes camera.
+                        sign_key = {"Cam xe tai (P.106a)": "truck", "Dung do trai phep": "park"}.get(violation_reason)
+                        if violation_reason.startswith("Cam re trai"):
+                            sign_key = "left"
+                        sign = self._confirmed.get(sign_key)
+                        job = partial(
+                            self._save_violation, copy(self.config), copy(v), tid,
+                            raw_frame, canvas_frame, sign.conf if sign else 0.0, mean_veh_conf,
+                            is_calibrated, speed_kmh, violation_reason, trigger_detail,
+                            self.frame_ring_buffer[0] if self.frame_ring_buffer else canvas_frame,
+                            list(self.clip_ring_buffer) + [canvas_frame.copy()], datetime.now(),
                         )
-
-                        # Determine verification status based on evidence quality
-                        is_high_conf = (
-                            anpr_res.plate_status == "READ"
-                            and mean_veh_conf >= self.config.min_vehicle_conf
-                            and (is_calibrated or "Qua toc do" not in violation_reason)
-                        )
-                        ver_status = (
-                            "TỰ ĐỘNG XÁC NHẬN" if is_high_conf else "CẦN KIỂM TRA THỦ CÔNG"
-                        )
-                        ver_code = "AUTO_CONFIRMED" if is_high_conf else "NEEDS_REVIEW"
-
-                        self.violation_details[tid] = (
-                            violation_reason,
-                            anpr_res.plate_text,
-                            anpr_res.plate_conf,
-                            anpr_res.plate_status,
-                            ver_status,
-                        )
-
-                        before_f = self.frame_ring_buffer[0] if len(self.frame_ring_buffer) > 0 else canvas_frame
-                        after_f = canvas_frame
-                        clip_frames = list(self.clip_ring_buffer) + [canvas_frame.copy()]
-
-                        ev_path, pl_path, strip_path, clip_path, ev_hash = self.anpr.save_violation_evidence(
-                            annotated_canvas=canvas_frame,
-                            anpr_res=anpr_res,
-                            cam_key=self.config.cam_key,
-                            track_id=tid,
-                            vehicle_type=v.vehicle_type,
-                            speed_kmh=speed_kmh,
-                            is_speed_calibrated=is_calibrated,
-                            violation_label=violation_reason,
-                            verification_status=ver_code,
-                            trigger_reason=trigger_detail,
-                            box_canvas=(v.x1, v.y1, v.x2, v.y2),
-                            before_frame=before_f,
-                            after_frame=after_f,
-                            clip_frames=clip_frames,
-                            clip_fps=max(8.0, self.fps / 3.0),
-                        )
-
-                        cfg_snap = json.dumps(
-                            {
-                                "cam": self.config.cam_key,
-                                "speed_limit": self.config.speed_limit_kmh,
-                                "calibrated": is_calibrated,
-                                "direction_mode": self.config.direction_mode,
-                                "min_obs": self.config.min_observation_frames,
-                            },
-                            ensure_ascii=False,
-                        )
-
-                        rec = self.db.insert_violation(
-                            camera_id=f"CAM {self.config.cam_key}",
-                            track_id=tid,
-                            vehicle_type=v.vehicle_type,
-                            plate_number=anpr_res.plate_text,
-                            plate_conf=anpr_res.plate_conf,
-                            plate_status=anpr_res.plate_status,
-                            vehicle_conf=mean_veh_conf,
-                            sign_conf=self.max_sign_conf if "106" in violation_reason else 0.0,
-                            speed_kmh=speed_kmh,
-                            is_speed_calibrated=is_calibrated,
-                            violation_type=violation_reason,
-                            verification_status=ver_status,
-                            trigger_reason=trigger_detail,
-                            model_version=MODEL_VERSION_TAG,
-                            config_snapshot=cfg_snap,
-                            image_path=ev_path,
-                            plate_crop_path=pl_path,
-                            timeline_path=strip_path,
-                            clip_path=clip_path,
-                            evidence_hash=ev_hash,
-                        )
-                        self.new_violations.append(rec)
-                        logger.info(
-                            f"[VIOLATION] {rec.camera_id} | {v.vehicle_type} #{tid} | "
-                            f"Plate: {anpr_res.plate_text} ({anpr_res.plate_status}, conf={anpr_res.plate_conf:.2f}) | "
-                            f"Status: {ver_status} | Reason: {trigger_detail}"
-                        )
+                        if self.submit_evidence is None:
+                            rec, self.violation_details[tid] = job()
+                            self.new_violations.append(rec)
+                        else:
+                            self.violation_details[tid] = (violation_reason, "", 0.0, "PENDING", "")
+                            self.submit_evidence(job, self.violation_details, tid)
 
             is_violated = tid in self.violation_ids
             reasons: List[str] = []
@@ -710,6 +713,102 @@ class TrafficAnalyticsEngine:
         self.avg_speed_kmh = float(np.mean(active_speeds)) if active_speeds else 0.0
         self.last_enriched_vehicles = enriched_list
         return enriched_list
+
+    def _save_violation(
+        self, cfg, v, tid, raw_frame, canvas_frame, sign_conf, mean_veh_conf,
+        is_calibrated, speed_kmh, violation_reason, trigger_detail, before_f,
+        clip_frames, detected_at,
+    ):
+        anpr_res = self.anpr.recognize_plate(
+            raw_frame=raw_frame,
+            box_canvas=(v.x1, v.y1, v.x2, v.y2),
+            canvas_size=(canvas_frame.shape[1], canvas_frame.shape[0]),
+            cam_key=cfg.cam_key,
+            track_id=tid,
+            vehicle_type=v.vehicle_type,
+            min_plate_conf=cfg.min_plate_conf,
+        )
+
+        # Determine verification status based on evidence quality
+        is_high_conf = (
+            anpr_res.plate_status == "READ"
+            and mean_veh_conf >= cfg.min_vehicle_conf
+            and violation_reason != "Dung do trai phep"
+            and (is_calibrated or "Qua toc do" not in violation_reason)
+        )
+        ver_status = (
+            "TỰ ĐỘNG XÁC NHẬN" if is_high_conf else "CẦN KIỂM TRA THỦ CÔNG"
+        )
+        ver_code = "AUTO_CONFIRMED" if is_high_conf else "NEEDS_REVIEW"
+
+        details = (
+            violation_reason,
+            anpr_res.plate_text,
+            anpr_res.plate_conf,
+            anpr_res.plate_status,
+            ver_status,
+        )
+
+        ev_path, pl_path, strip_path, clip_path, ev_hash = self.anpr.save_violation_evidence(
+            annotated_canvas=canvas_frame,
+            anpr_res=anpr_res,
+            cam_key=cfg.cam_key,
+            track_id=tid,
+            vehicle_type=v.vehicle_type,
+            speed_kmh=speed_kmh,
+            is_speed_calibrated=is_calibrated,
+            violation_label=violation_reason,
+            verification_status=ver_code,
+            trigger_reason=trigger_detail,
+            box_canvas=(v.x1, v.y1, v.x2, v.y2),
+            before_frame=before_f,
+            after_frame=canvas_frame,
+            clip_frames=clip_frames,
+            detected_at=detected_at,
+            clip_fps=max(8.0, self.fps / 3.0),
+        )
+
+        cfg_snap = json.dumps(
+            {
+                "cam": cfg.cam_key,
+                "speed_limit": cfg.speed_limit_kmh,
+                "calibrated": is_calibrated,
+                "direction_mode": cfg.direction_mode,
+                "min_obs": cfg.min_observation_frames,
+            },
+            ensure_ascii=False,
+        )
+
+        rec = self.db.insert_violation(
+            camera_id=f"CAM {cfg.cam_key}",
+            track_id=tid,
+            vehicle_type=v.vehicle_type,
+            plate_number=anpr_res.plate_text,
+            plate_conf=anpr_res.plate_conf,
+            plate_status=anpr_res.plate_status,
+            vehicle_conf=mean_veh_conf,
+            sign_conf=sign_conf,
+            speed_kmh=speed_kmh,
+            is_speed_calibrated=is_calibrated,
+            violation_type=violation_reason,
+            verification_status=ver_status,
+            trigger_reason=trigger_detail,
+            model_version=MODEL_VERSION_TAG,
+            config_snapshot=cfg_snap,
+            image_path=ev_path,
+            plate_crop_path=pl_path,
+            timeline_path=strip_path,
+            clip_path=clip_path,
+            evidence_hash=ev_hash,
+            detected_at=detected_at,
+        )
+
+        logger.info(
+            f"[VIOLATION] {rec.camera_id} | {v.vehicle_type} #{tid} | "
+            f"Plate: {anpr_res.plate_text} ({anpr_res.plate_status}, conf={anpr_res.plate_conf:.2f}) | "
+            f"Status: {ver_status} | Reason: {trigger_detail}"
+        )
+        return rec, details
 
     def extrapolate_skipped_frame(self) -> None:
         """

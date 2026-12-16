@@ -46,6 +46,13 @@ class FineTariff:
 
 
 @dataclass
+class LiveAlert:
+    camera_id: str
+    track_id: int
+    violation_type: str
+
+
+@dataclass
 class ViolationRecord:
     """Comprehensive audit model for a traffic violation event."""
     id: Optional[int]
@@ -267,8 +274,9 @@ class ViolationDatabase:
         timeline_path: str = "",
         clip_path: str = "",
         evidence_hash: str = "",
+        detected_at: datetime | None = None,
     ) -> ViolationRecord:
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        timestamp = (detected_at or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
             cursor.execute(

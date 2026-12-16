@@ -1,11 +1,15 @@
 import time
-from typing import List, Optional
+import sys
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from typing import Optional
 import cv2
-import numpy as np
+import torch
+from statistics import median
 from PyQt6.QtCore import QMutex, QMutexLocker, QThread, pyqtSignal
 
 from core.config_manager import CameraConfig
-from core.database import ViolationDatabase
+from core.database import LiveAlert, ViolationDatabase
 from core.detector import UnifiedTrafficDetector
 from core.health_monitor import cleanup_expired_evidence, inspect_system_health
 from core.logger import get_app_logger
@@ -17,6 +21,21 @@ from core.tracker_analytics import TrafficAnalyticsEngine
 logger = get_app_logger("InferenceWorker")
 
 
+def _prepare_evidence_thread(anpr):
+    """Warm up the plate model before the first burst of violations."""
+    if sys.platform == "win32":
+        import ctypes
+        kernel = ctypes.windll.kernel32
+        kernel.SetThreadPriority(kernel.GetCurrentThread(), -1)  # BELOW_NORMAL
+    model = getattr(anpr, "plate_detector", None)
+    if model is not None:
+        try:
+            import numpy as np
+            model.predict(np.zeros((320, 320, 3), dtype=np.uint8), conf=0.28, verbose=False)
+        except Exception:
+            logger.warning("ANPR warm-up failed; will retry on first crop", exc_info=True)
+
+
 class VideoInferenceWorker(QThread):
     """
     Background QThread that decouples video decoding, YOLO multi-model inference,
@@ -24,7 +43,9 @@ class VideoInferenceWorker(QThread):
     Ensures the GUI never freezes during heavy inference.
     """
 
-    frame_ready = pyqtSignal(np.ndarray, np.ndarray, dict, list)  # (annotated_canvas, raw_canvas, telemetry, new_violations)
+    violations_ready = pyqtSignal(list, int)
+    alert_started = pyqtSignal(object, int)
+    alert_finished = pyqtSignal(object)
     stream_error = pyqtSignal(str)
     status_message = pyqtSignal(str)
 
@@ -43,6 +64,10 @@ class VideoInferenceWorker(QThread):
         self.anpr = anpr
         self.db = db
         self._mutex = QMutex()
+        self.frames = deque(maxlen=4)
+        self._pending_evidence = deque()
+        self.selection_id = 0
+        self._stream_selection = 0
 
         self._running = True
         self._paused = False
@@ -56,20 +81,52 @@ class VideoInferenceWorker(QThread):
 
     def request_camera_switch(self, new_config: CameraConfig) -> None:
         with QMutexLocker(self._mutex):
+            self.selection_id += 1
             self._pending_config = new_config
+            self.frames.clear()
 
     def request_state_reset(self) -> None:
         with QMutexLocker(self._mutex):
             self._reset_requested = True
+            self.frames.clear()
 
     def set_paused(self, paused: bool) -> None:
         with QMutexLocker(self._mutex):
             self._paused = paused
 
-    def stop_worker(self) -> None:
+    def stop_worker(self, wait=True) -> None:
         with QMutexLocker(self._mutex):
             self._running = False
-        self.wait(8000)
+        if wait:
+            self.wait()
+
+    def _submit_evidence(self, job, details, tid):
+        alert = LiveAlert(f"CAM {self.engine.config.cam_key}", tid, details[tid][0])
+        self.alert_started.emit(alert, self._stream_selection)
+        # Absorb a burst across camera changes without dropping evidence.
+        # Consecutive jobs share the same ring-buffer frames.
+        if len(self._pending_evidence) >= 12:
+            self._collect_evidence(wait=True)
+        self._pending_evidence.append((self._executor.submit(job), details, tid, self._stream_selection, alert))
+
+    def _collect_evidence(self, wait=False):
+        while self._pending_evidence:
+            future, details, tid, selection, alert = self._pending_evidence[0]
+            if not wait and not future.done():
+                return
+            self._pending_evidence.popleft()
+            try:
+                record, result = future.result()
+            except Exception as exc:
+                logger.exception("Evidence processing failed")
+                self.stream_error.emit(f"Lỗi lưu bằng chứng: {exc}")
+            else:
+                # This dictionary belongs to the original camera and playback loop.
+                details[tid] = result
+                self.violations_ready.emit([record], selection)
+            finally:
+                self.alert_finished.emit(alert)
+            wait = False
 
     def _init_stream(self, cfg: CameraConfig) -> bool:
         if self.stream is not None:
@@ -89,6 +146,7 @@ class VideoInferenceWorker(QThread):
         fps = self.stream.fps
         self.detector.reset_tracker()
         self.engine = TrafficAnalyticsEngine(cfg, self.anpr, self.db, fps=fps)
+        self.engine.submit_evidence = self._submit_evidence
         kind_tag = "LIVE STREAM" if self.stream.is_live else "VIDEO FILE"
         info = f"--> Đã nạp thành công [{kind_tag}]: {cfg.name} ({cfg.video_path} | {fps:.0f} FPS)"
         logger.info(info)
@@ -96,17 +154,33 @@ class VideoInferenceWorker(QThread):
         return True
 
     def run(self) -> None:
+        # Leave CPU capacity for ONNX, OCR and the Qt event loop.
+        if not torch.cuda.is_available():
+            torch.set_num_threads(min(2, torch.get_num_threads()))
+        # A single consumer keeps OCR voting and database writes in trigger order.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="Evidence") as executor:
+            self._executor = executor
+            executor.submit(_prepare_evidence_thread, self.anpr)
+            self._process_stream()
+        self._collect_evidence()
+
+    def _process_stream(self) -> None:
         stream_ok = False
+        last_detection = None
+        periods = deque(maxlen=5)
         try:
             cleanup_expired_evidence(self.db.db_path, self.anpr.output_dir)
         except Exception as exc:
             logger.debug("Retention startup check skipped: %s", exc)
 
         while True:
+            self._collect_evidence()
             with QMutexLocker(self._mutex):
                 if not self._running:
                     break
                 pending_cfg = self._pending_config
+                if pending_cfg is not None:
+                    self._stream_selection = self.selection_id
                 self._pending_config = None
                 do_reset = self._reset_requested
                 self._reset_requested = False
@@ -114,6 +188,9 @@ class VideoInferenceWorker(QThread):
 
             if pending_cfg is not None:
                 stream_ok = self._init_stream(pending_cfg)
+            if pending_cfg is not None or do_reset or is_paused:
+                last_detection = None
+                periods.clear()
 
             if do_reset and self.engine is not None:
                 self.detector.reset_tracker()
@@ -125,8 +202,18 @@ class VideoInferenceWorker(QThread):
                 continue
 
             try:
+                # Keep every file frame. Live streams favour the most recent preview.
+                if not self.stream.is_live and len(self.frames) == self.frames.maxlen:
+                    waiting = time.monotonic()
+                    self.msleep(4)
+                    # Waiting for the GUI is not inference time.
+                    if last_detection is not None:
+                        last_detection += time.monotonic() - waiting
+                    continue
                 ret, raw_frame, frame_ts, did_loop = self.stream.read()
                 if did_loop:
+                    last_detection = None
+                    periods.clear()
                     self.detector.reset_tracker()
                     self.engine.reset_state()
                     logger.info(f"Video '{self.current_config.video_path}' kết thúc, tự động phát lặp lại và reset tracker.")
@@ -146,11 +233,9 @@ class VideoInferenceWorker(QThread):
                     signs = self.detector.detect_signs(canvas_frame, conf=0.18, raw_frame=raw_frame)
                     self.engine.update_signs(signs)
 
-                new_viols: List = []
                 if self.engine.frame_idx % (self.SKIP_FRAMES + 1) == 0 or self.engine.frame_idx == 1:
                     vehicles = self.detector.detect_and_track_vehicles(canvas_frame)
                     self.engine.process_detections(vehicles, raw_frame, canvas_frame, frame_time_sec=frame_ts)
-                    new_viols = list(self.engine.new_violations)
                 else:
                     self.engine.extrapolate_skipped_frame()
 
@@ -170,13 +255,30 @@ class VideoInferenceWorker(QThread):
                     "congestion_threshold": self.engine.config.congestion_threshold,
                     "counts": dict(self.engine.counts),
                     "avg_speed_kmh": self.engine.avg_speed_kmh,
-                    "is_speed_calibrated": self.engine.config.is_speed_calibrated,
+                    "is_speed_calibrated": self.engine.config.is_speed_calibrated and all(
+                        v.is_speed_calibrated for v in self.engine.last_enriched_vehicles if v.speed_kmh > 3
+                    ),
                     "total_violations": len(self.engine.violation_ids),
                     "stream_health": self.stream.health_state,
                     "is_live": self.stream.is_live,
                 }
-                self.frame_ready.emit(annotated, canvas_frame, telemetry, new_viols)
-                time.sleep(0.008)
+                # Measure whole inference cycles, including the extrapolated frames.
+                stride = self.SKIP_FRAMES + 1
+                if self.engine.frame_idx == 1 and stride > 1:
+                    # Seed the first pair without counting model warm-up.
+                    last_detection = time.monotonic()
+                if self.engine.frame_idx % stride == 0:
+                    completed = time.monotonic()
+                    if last_detection is not None:
+                        sample = (completed - last_detection) / stride
+                        periods.append(sample)
+                    last_detection = completed
+                # A single slow OCR job should not slow down subsequent playback.
+                period = median(periods) if periods else 0.0
+                interval = max(1 / self.stream.fps, min(period, 0.5))
+                with QMutexLocker(self._mutex):
+                    if self._pending_config is None and not self._reset_requested:
+                        self.frames.append((annotated, canvas_frame, telemetry, interval))
 
             except Exception as e:
                 logger.exception(f"Lỗi trong luồng xử lý AI: {e}")

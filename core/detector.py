@@ -105,6 +105,17 @@ class UnifiedTrafficDetector:
         self.base_model = YOLO(b_path)
         self.vn_model = YOLO(v_path)
         self.sign_model = YOLO(s_path)
+        self._vehicle_predictor = None
+        if (str(b_path).endswith(".onnx") and str(v_path).endswith(".onnx")
+                and os.getenv("TRAFFIC_INTEL_GPU", "1") != "0"):
+            try:
+                import torch
+                from core.intel_inference import IntelPredictor, ov
+                if not torch.cuda.is_available() and "GPU" in ov.Core().available_devices:
+                    self._vehicle_predictor = IntelPredictor
+            except (ImportError, AttributeError, RuntimeError, OSError) as exc:
+                print(f"[AI Core] Using default runtime: {exc}")
+        self._sign_predictor = self._vehicle_predictor if str(s_path).endswith(".onnx") else None
         self.backend_summary = f"base={os.path.basename(b_path)}, vn={os.path.basename(v_path)}, sign={os.path.basename(s_path)}"
         print(f"[AI Core] Đã nạp thành công 3 mô hình ({self.backend_summary})!")
 
@@ -119,7 +130,7 @@ class UnifiedTrafficDetector:
         self, frame: np.ndarray, conf: float = 0.18, raw_frame: Optional[np.ndarray] = None
     ) -> List[DetectedSign]:
         """Scans frame for Vietnamese traffic signs with supplemental high-res patch scan for sidewalk signs."""
-        results = self.sign_model.predict(frame, conf=conf, verbose=False)
+        results = self.sign_model.predict(frame, conf=conf, verbose=False, predictor=self._sign_predictor)
         signs: List[DetectedSign] = []
         if results:
             for box in results[0].boxes:
@@ -139,7 +150,8 @@ class UnifiedTrafficDetector:
             y_start, y_end = int(sh * 0.25), int(sh * 0.95)
             x_start, x_end = int(sw * 0.60), sw
             patch = src_for_patch[y_start:y_end, x_start:x_end]
-            patch_res = self.sign_model.predict(patch, conf=max(0.12, conf * 0.7), verbose=False)
+            patch_res = self.sign_model.predict(patch, conf=max(0.12, conf * 0.7), verbose=False,
+                                                predictor=self._sign_predictor)
             if patch_res:
                 for pbox in patch_res[0].boxes:
                     p_cls = int(pbox.cls[0])
@@ -173,6 +185,7 @@ class UnifiedTrafficDetector:
         """
         results = self.base_model.track(
             frame,
+            predictor=self._vehicle_predictor,
             persist=True,
             tracker="bytetrack.yaml",
             classes=[2, 3, 5, 7],
@@ -202,7 +215,8 @@ class UnifiedTrafficDetector:
                 )
 
         # Supplemental scan for small/distant motorbikes using VN model
-        vn_res = self.vn_model.predict(frame, conf=0.15, imgsz=640, verbose=False)
+        vn_res = self.vn_model.predict(frame, conf=0.15, imgsz=640, verbose=False,
+                                       predictor=self._vehicle_predictor)
         extra_id_counter = 7000
 
         if vn_res:

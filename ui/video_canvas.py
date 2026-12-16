@@ -66,7 +66,8 @@ class InteractiveVideoCanvas(QLabel):
         self._refresh_display()
 
     def update_frame(self, bgr_frame: np.ndarray) -> None:
-        self._last_bgr_frame = bgr_frame.copy()
+        # The renderer hands off a fresh array for each frame.
+        self._last_bgr_frame = np.ascontiguousarray(bgr_frame)
         self._refresh_display()
 
     def _refresh_display(self) -> None:
@@ -77,7 +78,9 @@ class InteractiveVideoCanvas(QLabel):
         target_w = max(64, rect.width() - 2)
         target_h = max(36, rect.height() - 2)
 
-        display = self._last_bgr_frame.copy()
+        display = self._last_bgr_frame
+        if self.draw_mode != "NONE":
+            display = display.copy()
 
         # Draw interactive overlays while user is actively drawing with mouse
         if self.draw_mode in ("DRAW_LINE", "DRAW_DIVIDER"):
@@ -110,15 +113,13 @@ class InteractiveVideoCanvas(QLabel):
             if len(pts) >= 1 and self._current_mouse:
                 cv2.line(display, pts[-1], self._current_mouse, (200, 200, 200), 1, cv2.LINE_AA)
 
-        rgb = cv2.cvtColor(display, cv2.COLOR_BGR2RGB)
-        h, w, ch = rgb.shape
-        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888)
-        pixmap = QPixmap.fromImage(qimg).scaled(
-            QSize(target_w, target_h),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.setPixmap(pixmap)
+        h, w = display.shape[:2]
+        size = QSize(w, h).scaled(target_w, target_h, Qt.AspectRatioMode.KeepAspectRatio)
+        if (w, h) != (size.width(), size.height()):
+            display = cv2.resize(display, (size.width(), size.height()), interpolation=cv2.INTER_LINEAR)
+        qimg = QImage(display.data, size.width(), size.height(), display.strides[0],
+                      QImage.Format.Format_BGR888)
+        self.setPixmap(QPixmap.fromImage(qimg))
 
     def _map_widget_to_canvas(self, wx: int, wy: int) -> Optional[Tuple[int, int]]:
         pixmap = self.pixmap()

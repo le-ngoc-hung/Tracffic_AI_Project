@@ -73,19 +73,19 @@ def generate_violation_ticket_pdf(
 
     evidence_html = ""
     if main_img_uri or plate_img_uri:
-        evidence_html += "<table class='img-table'><tr>"
+        evidence_html += "<table class='img-table' style='page-break-inside: avoid;'><tr>"
         if main_img_uri:
             evidence_html += (
-                f"<td style='width:68%; vertical-align:top;'>"
+                f"<td style='width:66%; vertical-align:top;'>"
                 f"<div class='img-cap'>1. Ảnh toàn cảnh thời điểm vi phạm</div>"
-                f"<img src='{main_img_uri}' width='430'/>"
+                f"<img src='{main_img_uri}' width='355'/>"
                 f"</td>"
             )
         if plate_img_uri:
             evidence_html += (
-                f"<td style='width:32%; vertical-align:top;'>"
+                f"<td style='width:34%; vertical-align:top;'>"
                 f"<div class='img-cap'>2. Ảnh cắt biển số (ANPR)</div>"
-                f"<img src='{plate_img_uri}' width='190'/>"
+                f"<img src='{plate_img_uri}' width='175'/>"
                 f"<div class='plate-badge'>{esc(record.plate_number)}</div>"
                 f"</td>"
             )
@@ -93,9 +93,9 @@ def generate_violation_ticket_pdf(
 
     if timeline_img_uri:
         evidence_html += (
-            f"<div style='margin-top:8px;'>"
+            f"<div style='margin-top:6px; page-break-inside: avoid;'>"
             f"<div class='img-cap'>3. Chuỗi khung hình Trước - Trong - Sau vi phạm (Before / During / After)</div>"
-            f"<img src='{timeline_img_uri}' width='630'/>"
+            f"<img src='{timeline_img_uri}' width='580'/>"
             f"</div>"
         )
 
@@ -107,85 +107,87 @@ def generate_violation_ticket_pdf(
     <style>
         body {{
             font-family: 'Segoe UI', Arial, sans-serif;
-            font-size: 10pt;
-            color: #111827;
-            line-height: 1.38;
+            font-size: 9.5pt;
+            color: #111111;
+            line-height: 1.3;
         }}
         .header-table {{
             width: 100%;
             border-collapse: collapse;
-            margin-bottom: 10px;
+            margin-bottom: 6px;
         }}
         .header-left {{
-            width: 45%;
+            width: 46%;
             text-align: center;
             vertical-align: top;
-            font-size: 9.5pt;
+            font-size: 9pt;
+            padding-right: 14px;
         }}
         .header-right {{
-            width: 55%;
+            width: 54%;
             text-align: center;
             vertical-align: top;
-            font-size: 9.5pt;
+            font-size: 9pt;
+            padding-left: 14px;
         }}
         .title-box {{
             text-align: center;
-            margin: 8px 0 12px 0;
-            padding: 8px;
-            border-top: 2px solid #1e3a8a;
-            border-bottom: 2px solid #1e3a8a;
-            background-color: #f8fafc;
+            margin: 5px 0 8px 0;
+            padding: 6px;
+            border-top: 1.5px solid #111111;
+            border-bottom: 1.5px solid #111111;
+            background-color: #ffffff;
         }}
         .title-main {{
-            font-size: 13.5pt;
+            font-size: 12.5pt;
             font-weight: bold;
-            color: #1e3a8a;
+            color: #111111;
             margin: 0;
         }}
         .title-sub {{
-            font-size: 9.5pt;
-            color: #475569;
-            margin-top: 3px;
+            font-size: 9pt;
+            color: #333333;
+            margin-top: 2px;
         }}
         .sec-title {{
-            font-size: 10.5pt;
+            font-size: 10pt;
             font-weight: bold;
-            color: #0f172a;
-            background-color: #e2e8f0;
-            padding: 4px 8px;
-            margin-top: 10px;
-            margin-bottom: 6px;
-            border-left: 4px solid #1d4ed8;
+            color: #111111;
+            background-color: #f2f2f2;
+            padding: 3px 8px;
+            margin-top: 7px;
+            margin-bottom: 4px;
+            border-left: 3px solid #111111;
         }}
         .info-table {{
             width: 100%;
             border-collapse: collapse;
-            margin-bottom: 6px;
+            margin-bottom: 4px;
         }}
         .info-table td {{
-            border: 1px solid #cbd5e1;
-            padding: 5px 7px;
-            font-size: 9.5pt;
+            border: 1px solid #888888;
+            padding: 3.5px 6px;
+            font-size: 9pt;
         }}
         .info-table td.lbl {{
             width: 21%;
-            background-color: #f8fafc;
-            color: #334155;
+            background-color: #f7f7f7;
+            color: #111111;
             font-weight: bold;
         }}
         .violation-highlight {{
-            color: #b91c1c;
+            color: #111111;
             font-weight: bold;
         }}
         .fine-highlight {{
-            color: #b45309;
+            color: #111111;
             font-weight: bold;
         }}
         .notice-muted {{
-            border: 1px dashed #94a3b8;
-            background-color: #f8fafc;
+            border: 1px dashed #666666;
+            background-color: #fafafa;
             padding: 8px;
-            color: #475569;
+            color: #333333;
             font-size: 9pt;
         }}
         .img-table {{
@@ -195,30 +197,31 @@ def generate_violation_ticket_pdf(
         .img-table td {{
             padding: 4px;
             text-align: center;
-            border: 1px solid #e2e8f0;
+            border: 1px solid #999999;
         }}
         .img-cap {{
             font-size: 8.5pt;
             font-weight: bold;
-            color: #334155;
+            color: #111111;
             margin-bottom: 4px;
         }}
         .plate-badge {{
             margin-top: 6px;
             display: inline-block;
             padding: 3px 10px;
-            border: 2px solid #0f172a;
-            background-color: #fef08a;
+            border: 1.5px solid #111111;
+            background-color: #f5f5f5;
+            color: #111111;
             font-weight: bold;
             font-size: 11pt;
         }}
         .footer-audit {{
             margin-top: 10px;
             padding: 6px 8px;
-            background-color: #f1f5f9;
-            border: 1px solid #cbd5e1;
+            background-color: #f7f7f7;
+            border: 1px solid #999999;
             font-size: 8pt;
-            color: #334155;
+            color: #222222;
         }}
         .sign-table {{
             width: 100%;
@@ -323,7 +326,7 @@ def generate_violation_ticket_pdf(
     layout = QPageLayout(
         QPageSize(QPageSize.PageSizeId.A4),
         QPageLayout.Orientation.Portrait,
-        QMarginsF(12, 12, 12, 12),
+        QMarginsF(10, 10, 10, 10),
         QPageLayout.Unit.Millimeter,
     )
     printer.setPageLayout(layout)

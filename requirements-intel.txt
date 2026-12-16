@@ -1,0 +1,4 @@
+# Optional Intel GPU runtime for the existing ONNX models.
+-r requirements.txt
+ultralytics==8.4.212
+openvino==2026.5.1

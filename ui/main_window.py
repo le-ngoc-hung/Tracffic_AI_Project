@@ -1,4 +1,5 @@
 import os
+import time
 import shutil
 from typing import Dict, List, Optional
 import cv2
@@ -33,6 +34,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core.ai_voice_narrator import (
+    live_phrase,
     AISettings,
     ViolationVoiceWorker,
     load_ai_settings,
@@ -48,6 +50,7 @@ from core.renderer import render_annotated_canvas
 from core.stream_reader import is_live_stream, parse_video_source
 from core.ticket_pdf import generate_violation_ticket_pdf
 from ui.inference_worker import VideoInferenceWorker
+from ui.playback import Playback
 from ui.video_canvas import InteractiveVideoCanvas
 
 logger = get_app_logger("MainWindow")
@@ -678,7 +681,7 @@ class AddCameraDialog(QDialog):
             enable_no_truck_rule=True,
             enable_speed_rule=True,
             enable_wrong_way_rule=True,
-            enable_illegal_parking_rule=True,
+            enable_illegal_parking_rule=False,
             enable_no_left_turn_rule=True,
         )
         self.accept()
@@ -929,6 +932,7 @@ class TrafficMonitoringWindow(QMainWindow):
             )
 
         self.voice_worker = ViolationVoiceWorker(self.ai_settings, self)
+        self.voice_worker.select_camera(initial_cam_key)
         self.voice_worker.narration_ready.connect(self._on_voice_narration_ready)
         self.voice_worker.start()
 
@@ -944,7 +948,11 @@ class TrafficMonitoringWindow(QMainWindow):
             initial_config=initial_cfg,
             parent=self,
         )
-        self.worker.frame_ready.connect(self._on_worker_frame_ready)
+        self._next_telemetry = 0.0
+        self.playback = Playback(self.worker, self._on_worker_frame_ready)
+        self.worker.violations_ready.connect(self._on_violations)
+        self.worker.alert_started.connect(self._on_live_alert)
+        self.worker.alert_finished.connect(self._finish_live_alert)
         self.worker.stream_error.connect(self._on_worker_stream_error)
         self.worker.status_message.connect(self._on_worker_status_message)
         self.worker.start()
@@ -1440,6 +1448,11 @@ class TrafficMonitoringWindow(QMainWindow):
         filter_bar.addWidget(self.lbl_viol_count)
 
         viol_layout.addLayout(filter_bar)
+        self._live_alerts = {}
+        self.live_banner = QLabel()
+        self.live_banner.setStyleSheet("color: #ffbe74; font-weight: bold;")
+        self.live_banner.hide()
+        viol_layout.addWidget(self.live_banner)
 
         self.table_violations = QTableWidget(0, 7)
         self.table_violations.setHorizontalHeaderLabels(
@@ -1664,6 +1677,9 @@ class TrafficMonitoringWindow(QMainWindow):
             self.btn_del_cam.setEnabled(self.current_cam_key not in ("1", "2", "3", "4"))
 
     def switch_camera(self, cam_key: str) -> None:
+        self.voice_worker.select_camera(cam_key)
+        self._live_alerts.clear()
+        self.live_banner.hide()
         self.current_cam_key = cam_key
         for k, btn in self.cam_buttons.items():
             btn.setChecked(k == cam_key)
@@ -1738,12 +1754,6 @@ class TrafficMonitoringWindow(QMainWindow):
         cfg.congestion_threshold = int(self.spin_congestion.value())
         cfg.direction_mode = str(self.combo_direction.currentData())
         cfg.is_speed_calibrated = self.chk_calibrated.isChecked()
-        cfg.enable_no_truck_rule = True
-        cfg.enable_speed_rule = True
-        cfg.enable_wrong_way_rule = True
-        cfg.enable_illegal_parking_rule = True
-        cfg.enable_no_left_turn_rule = True
-
         ok, msg = cfg.validate()
         if not ok:
             QMessageBox.warning(self, "Cấu hình không hợp lệ", msg)
@@ -1762,6 +1772,8 @@ class TrafficMonitoringWindow(QMainWindow):
             )
         if hasattr(self, "worker"):
             self.worker.set_paused(checked)
+            self.playback.set_paused(checked)
+            self._next_telemetry = 0.0
 
     def _activate_draw_mode(self, mode: str) -> None:
         self.btn_draw_line.setChecked(mode == "DRAW_LINE")
@@ -1870,15 +1882,39 @@ class TrafficMonitoringWindow(QMainWindow):
         annotated_canvas: np.ndarray,
         raw_canvas: np.ndarray,
         telemetry: dict,
-        new_violations: List[ViolationRecord],
     ) -> None:
         self._last_canvas_frame = raw_canvas
         self.video_canvas.update_frame(annotated_canvas)
-        self._update_telemetry_labels(telemetry)
+        now = time.monotonic()
+        if now >= self._next_telemetry:
+            self._update_telemetry_labels(telemetry)
+            self._next_telemetry = now + 0.2
+
+    def _on_live_alert(self, alert, selection):
+        if selection != self.worker.selection_id:
+            return
+        self.voice_worker.enqueue(alert)
+        self._live_alerts[id(alert)] = alert
+        self._update_live_banner()
+
+    def _finish_live_alert(self, alert):
+        self._live_alerts.pop(id(alert), None)
+        self._update_live_banner()
+
+    def _update_live_banner(self):
+        if not self._live_alerts:
+            self.live_banner.hide()
+            return
+        alert = next(reversed(self._live_alerts.values()))
+        lang = self.ai_settings.ui_language
+        pending = "Processing" if lang == "en" else "Đang xử lý"
+        _, phrase = live_phrase(alert, lang)
+        self.live_banner.setText(f"{alert.camera_id} #{alert.track_id} · {phrase} · {pending} ({len(self._live_alerts)})")
+        self.live_banner.show()
+
+    def _on_violations(self, new_violations: List[ViolationRecord], selection: int) -> None:
         if new_violations:
             self._refresh_violation_table(select_top=True)
-            if hasattr(self, "voice_worker") and self.ai_settings.voice_enabled:
-                self.voice_worker.enqueue(new_violations[0], force=False)
 
     def _on_worker_stream_error(self, err_msg: str) -> None:
         self.status_banner.setText(f"❌ LỖI NGUỒN VIDEO: {err_msg}")
@@ -2296,17 +2332,30 @@ class TrafficMonitoringWindow(QMainWindow):
                 self, "Thông báo", "Chưa có sự kiện vi phạm nào để đọc."
             )
             return
+        if rec.camera_id != f"CAM {self.current_cam_key}":
+            self.status_banner.setText(f"Hãy chuyển sang {rec.camera_id} để nghe hồ sơ này.")
+            return
         if hasattr(self, "voice_worker"):
             self.status_banner.setText("⏳ AI Google Studio đang tạo câu đọc lỗi...")
             self.voice_worker.enqueue(rec, force=True)
 
-    def _on_voice_narration_ready(self, sentence: str, source: str) -> None:
+    def _on_voice_narration_ready(self, sentence: str, source: str, cancelled) -> None:
+        if cancelled.is_set():
+            return
         tag = "AI Gemini" if source == "gemini" else "Offline"
         self.status_banner.setText(f"🔊 [{tag}] {sentence}")
 
     def closeEvent(self, event) -> None:
+        self.playback.timer.stop()
+        if self.worker.isRunning():
+            event.ignore()
+            if not getattr(self, "_closing", False):
+                self._closing = True
+                self.setEnabled(False)
+                self.status_banner.setText("Đang hoàn tất xử lý và lưu bằng chứng…")
+                self.worker.finished.connect(self.close)
+                self.worker.stop_worker(wait=False)
+            return
         if hasattr(self, "voice_worker"):
             self.voice_worker.stop()
-        if hasattr(self, "worker"):
-            self.worker.stop_worker()
         super().closeEvent(event)

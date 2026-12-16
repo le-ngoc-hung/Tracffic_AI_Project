@@ -53,6 +53,8 @@ class CameraConfig:
     enable_illegal_parking_rule: bool = False
     enable_no_left_turn_rule: bool = True
 
+    parking_min_seconds: float = 3.0
+
     def validate(self, canvas_w: int = 854, canvas_h: int = 480) -> Tuple[bool, str]:
         """Validates ROI polygon, counting line, and numeric thresholds."""
         if len(self.counting_line) != 2:
@@ -72,6 +74,9 @@ class CameraConfig:
         if area < 2500.0:
             return False, f"Diện tích vùng ROI quá nhỏ ({area:.0f} px² < 2500 px²)."
 
+        if not (0 < self.parking_min_seconds < float("inf")):
+            return False, "Invalid parking duration"
+
         if not (10.0 <= self.speed_limit_kmh <= 200.0):
             return False, "Giới hạn tốc độ phải nằm trong khoảng 10 - 200 km/h."
 
@@ -88,12 +93,12 @@ DEFAULT_CAMERA_CONFIGS: Dict[str, CameraConfig] = {
         video_path="videos/cam1_normal.mp4",
         counting_line=[[55, 345], [815, 345]],
         roi_polygon=[[50, 175], [805, 175], [840, 465], [15, 465]],
-        divider_line=[[412, 175], [405, 465]],
+        divider_line=[[415, 199], [405, 281]],
         direction_mode="URBAN_2WAY",
         calibration_quad=[[180, 185], [680, 185], [820, 455], [40, 455]],
         real_world_width_m=12.0,
         real_world_length_m=24.0,
-        is_speed_calibrated=True,
+        is_speed_calibrated=False,
         speed_limit_kmh=50.0,
         meters_per_pixel=0.085,
         congestion_threshold=14,
@@ -137,7 +142,7 @@ DEFAULT_CAMERA_CONFIGS: Dict[str, CameraConfig] = {
         calibration_quad=[[340, 175], [720, 175], [835, 460], [260, 460]],
         real_world_width_m=14.0,
         real_world_length_m=36.0,
-        is_speed_calibrated=True,
+        is_speed_calibrated=False,
         speed_limit_kmh=60.0,
         meters_per_pixel=0.135,
         congestion_threshold=9,
@@ -154,12 +159,12 @@ DEFAULT_CAMERA_CONFIGS: Dict[str, CameraConfig] = {
         video_path="videos/cam4_highway.mp4",
         counting_line=[[60, 340], [825, 340]],
         roi_polygon=[[210, 175], [765, 175], [845, 470], [25, 470]],
-        divider_line=[[640, 175], [475, 470]],
+        divider_line=[[551, 175], [412, 470]],
         direction_mode="HIGHWAY_2WAY",
         calibration_quad=[[250, 185], [750, 185], [835, 460], [45, 460]],
         real_world_width_m=22.0,
         real_world_length_m=45.0,
-        is_speed_calibrated=True,
+        is_speed_calibrated=False,
         speed_limit_kmh=80.0,
         meters_per_pixel=0.165,
         congestion_threshold=10,
@@ -182,7 +187,7 @@ DEFAULT_CAMERA_CONFIGS: Dict[str, CameraConfig] = {
         calibration_quad=[[380, 100], [810, 100], [835, 450], [220, 450]],
         real_world_width_m=9.5,
         real_world_length_m=18.0,
-        is_speed_calibrated=True,
+        is_speed_calibrated=False,
         speed_limit_kmh=40.0,
         meters_per_pixel=0.065,
         congestion_threshold=8,
@@ -232,7 +237,8 @@ class ConfigManager:
                 for key, cam_data in raw.items():
                     if key.isdigit() and key not in DEFAULT_CAMERA_CONFIGS and isinstance(cam_data, dict):
                         valid_fields = {k: v for k, v in cam_data.items() if k in template_fields}
-                        merged = {**template_fields, **valid_fields, "cam_key": key}
+                        defaults = CameraConfig(key, f"CAM {key}", "")
+                        merged = {**asdict(defaults), **valid_fields, "cam_key": key}
                         cfg = CameraConfig(**merged)
                         ok, _ = cfg.validate()
                         if ok:

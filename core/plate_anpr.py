@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from collections import OrderedDict
 from datetime import datetime
 import hashlib
 import os
@@ -10,7 +11,10 @@ try:
     from rapidocr_onnxruntime import RapidOCR
 except ImportError:
     class RapidOCR:
-        def __call__(self, img):
+        def __init__(self, **kwargs):
+            pass
+
+        def __call__(self, img, **kwargs):
             return None, 0.0
 
 from core.logger import get_app_logger
@@ -45,8 +49,10 @@ class LicensePlateANPR:
     def __init__(self, output_dir: str = "violations"):
         self.output_dir = output_dir
         os.makedirs(self.output_dir, exist_ok=True)
-        self.ocr_engine = RapidOCR()
+        # Avoid competing with the three YOLO sessions for every CPU core.
+        self.ocr_engine = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
         self.plate_detector = self._load_optional_plate_detector()
+        self._ocr_cache = OrderedDict()
         # Cache genuine readings and multi-frame weighted votes per (cam_key, track_id)
         self._best_reads: Dict[Tuple[str, int], Tuple[str, float, str]] = {}
         self._plate_votes: Dict[Tuple[str, int], Dict[str, float]] = {}
@@ -248,6 +254,26 @@ class LicensePlateANPR:
     def run_ocr_on_plate_image(
         self, plate_bgr: np.ndarray, min_conf_threshold: float = 0.65
     ) -> Tuple[str, float, str]:
+        # Replays can supply the exact same crop. Cache only text results,
+        # never a vehicle ID, image, violation decision or evidence file.
+        if plate_bgr is None or not plate_bgr.size:
+            return self._read_crop(plate_bgr, min_conf_threshold)
+        key = (plate_bgr.shape, plate_bgr.dtype.str, min_conf_threshold,
+               hashlib.sha256(np.ascontiguousarray(plate_bgr)).digest())
+        if key in self._ocr_cache:
+            self._ocr_cache.move_to_end(key)
+            return self._ocr_cache[key]
+        self._ocr_failed = False
+        result = self._read_crop(plate_bgr, min_conf_threshold)
+        if not self._ocr_failed:
+            self._ocr_cache[key] = result
+            if len(self._ocr_cache) > 128:
+                self._ocr_cache.popitem(last=False)
+        return result
+
+    def _read_crop(
+        self, plate_bgr: np.ndarray, min_conf_threshold: float = 0.65
+    ) -> Tuple[str, float, str]:
         """
         Runs RapidOCR on a plate image (supports both single-line and two-line plates).
         Returns (plate_text, confidence, status) where status is READ, LOW_CONFIDENCE, or UNREADABLE.
@@ -267,6 +293,7 @@ class LicensePlateANPR:
             try:
                 res, _ = self.ocr_engine(variant)
             except Exception as e:
+                self._ocr_failed = True
                 logger.debug(f"RapidOCR exception: {e}")
                 res = None
 
@@ -297,7 +324,7 @@ class LicensePlateANPR:
                     if valid_plate:
                         candidates.append((valid_plate, score))
         except Exception:
-            pass
+            self._ocr_failed = True
 
         if not candidates:
             return "KHÔNG ĐỌC ĐƯỢC", 0.0, "UNREADABLE"
@@ -433,6 +460,7 @@ class LicensePlateANPR:
         after_frame: Optional[np.ndarray] = None,
         clip_frames: Optional[List[np.ndarray]] = None,
         clip_fps: float = 12.0,
+        detected_at: Optional[datetime] = None,
     ) -> Tuple[str, str, str, str, str]:
         """
         Saves:
@@ -443,8 +471,9 @@ class LicensePlateANPR:
         5. Computes SHA-256 integrity hash of the saved report image
         Returns (evidence_path, plate_path, strip_path, clip_path, evidence_hash).
         """
-        time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-        display_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        detected_at = detected_at or datetime.now()
+        time_str = detected_at.strftime("%Y%m%d_%H%M%S")
+        display_time = detected_at.strftime("%Y-%m-%d %H:%M:%S")
         base_name = f"cam{cam_key}_{vehicle_type.lower()}_id{track_id}_{time_str}"
 
         evidence_path = os.path.join(self.output_dir, f"{base_name}.jpg")
