@@ -6,31 +6,19 @@ Tài liệu này trình bày chi tiết về cấu trúc mã nguồn, nguyên l�
 
 ## 1. CẤU TRÚC THƯ MỤC VÀ TRÁCH NHIỆM MÔ-ĐUN
 
-Dự án được tổ chức theo kiến trúc phân tầng **Clean OOP Architecture**:
+Xem [sơ đồ thư mục trong README](../README.md) để tìm tệp theo chức năng. Các luồng chính dưới đây cho biết nên bắt đầu đọc ở đâu khi cần sửa một tính năng.
 
-```text
-Tracffic_AI_Project/
-├── configs/
-│   └── camera_configs.json          # Cấu hình độc lập (Vạch đếm, ROI, Giới hạn tốc độ, Hướng làn) cho từng Cam
-├── core/
-│   ├── config_manager.py            # Đọc/ghi cấu hình CameraConfig (JSON)
-│   ├── detector.py                  # Multi-Model AI Ensemble (YOLOv8s + VN Vehicle + VN Sign) + ByteTrack
-│   ├── tracker_analytics.py         # Đo tốc độ (km/h), kiểm tra ngược chiều, đếm xe, đo mật độ ROI
-│   ├── plate_anpr.py                # Nhận diện & trích xuất biển số Full HD ANPR + tạo biên bản phạt nguội
-│   ├── database.py                  # Lưu trữ vi phạm vào SQLite & tự động đồng bộ file CSV
-│   └── renderer.py                  # Vẽ vạch ROI mờ, quỹ đạo di chuyển (trail), nhãn tốc độ và bảng HUD
-├── ui/
-│   ├── video_canvas.py              # Widget QLabel hiển thị video + bắt sự kiện chuột vẽ ROI/Vạch đếm
-│   └── main_window.py               # Giao diện chính PyQt6 Dark Theme tích hợp toàn bộ hệ thống
-├── models/
-│   ├── sign_model.pt                # Model YOLO nhận diện 58 loại biển báo giao thông Việt Nam
-│   └── vehicle_model.pt             # Model YOLO chuyên nhận diện xe máy Việt Nam
-├── videos/                          # Thư mục chứa 4 kịch bản video Full HD
-├── violations/                      # Thư mục lưu cơ sở dữ liệu SQLite, file CSV và ảnh biên bản
-├── main.py                          # Điểm khởi chạy chính
-├── step2_business_logic.py          # Script chuyển tiếp tương thích ngược
-└── requirements.txt                 # Danh mục thư viện phụ thuộc
-```
+| Tác vụ | Luồng xử lý |
+|---|---|
+| Mở ứng dụng | `main.py` tạo `TrafficMonitoringWindow`. Lớp này kế thừa bố cục từ `MonitoringLayout`, nhận thao tác camera từ `CameraControlsMixin` và xử lý bảng vi phạm qua `ViolationPanelMixin`. |
+| Sửa giao diện | `ui/window_layout.py` dựng từng vùng và kết nối nút bấm. `ui/dark.qss` chứa kiểu chung. Mỗi hộp thoại có một tệp riêng trong `ui/dialogs/`. |
+| Phân tích hình ảnh | `ui/inference_worker.py` lấy khung hình, gọi `core/detector.py` rồi chuyển kết quả sang `TrafficAnalyticsEngine.process_detections`. |
+| Sửa quy tắc | `core/tracker_analytics.py` giữ trạng thái theo camera. Hàm `_evaluate_violation` xét điều kiện theo thứ tự ưu tiên. Các phép tính tốc độ, ngược chiều và rẽ trái nằm trong `core/motion_analysis.py`. |
+| Cảnh báo và lưu bằng chứng | Worker gửi tín hiệu `alert_started` trước khi xử lý OCR. `core/plate_anpr.py` đọc biển, `core/evidence.py` lưu tệp, `core/database.py` ghi hồ sơ. Khi lưu thành công, tín hiệu `violations_ready` cập nhật bảng. |
+| Giọng nói | `core/ai_voice_narrator.py` quản lý hàng đợi và phát âm thanh. Đổi câu cảnh báo ở `voice_phrases.py`, dịch vụ tạo giọng ở `voice_provider.py` và cấu hình ở `voice_settings.py`. Các câu thu sẵn nằm trong `assets/alerts/`. |
+| Thay đổi dữ liệu | Xem kiểu bản ghi trong `core/records.py`, tạo và nâng cấp bảng trong `core/db_schema.py`, truy vấn và xuất CSV trong `core/database.py`. Desktop và `web_portal.py` cùng dùng `ViolationDatabase`. |
+
+Khi thêm trường vào hồ sơ, kiểm tra cả đường ghi, đọc lại SQLite, xuất CSV, hiển thị trong ứng dụng và trang tra cứu. Khi đóng gói ứng dụng, giữ `dark.qss` cạnh `window_layout.py`.
 
 ---
 

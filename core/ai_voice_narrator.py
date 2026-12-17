@@ -1,288 +1,70 @@
-"""
-Module AI Google Studio (Gemini) đọc và thuyết minh lỗi vi phạm giao thông bằng tiếng Việt.
-Đầu ra luôn tuân theo đúng định dạng chuẩn:
-    "xe '<loại xe>' biển số <biển số> <lỗi của xe đó>"
-Hỗ trợ:
-  - Chuẩn hóa câu đọc tự nhiên qua Gemini API (Google AI Studio key).
-  - Tạo giọng đọc AI tiếng Việt qua Gemini TTS (chuyển PCM -> WAV phát trực tiếp bằng WinMM).
-  - Fallback ngoại tuyến an toàn nếu mất mạng / quá hạn mức API.
-  - Worker chạy trên QThread nền để không gây đơ hoặc giật kích thước giao diện PyQt6.
-"""
-
+"""Windows audio playback and the camera-aware speech queue."""
 from __future__ import annotations
 
 import base64
 import ctypes
-import hashlib
 import io
-import json
 import os
 import queue
-import re
 import subprocess
 import tempfile
-from threading import Event
 import time
 import wave
-from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from threading import Event
+from typing import Dict, Optional, Tuple
 
 import numpy as np
-import requests
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from core.database import LiveAlert, ViolationRecord
-
-
-def live_phrase(alert, language):
-    for prefix, key, vi, en in (
-        ("Qua toc do", "speed", "Phát hiện xe quá tốc độ", "Speeding detected"),
-        ("Dung do", "parking", "Phát hiện xe dừng đỗ trái phép", "Illegal parking detected"),
-        ("Cam xe tai", "truck", "Phát hiện xe tải vào đường cấm", "Truck in restricted zone"),
-        ("Cam re trai", "left", "Phát hiện xe rẽ trái tại nơi cấm rẽ", "Illegal left turn detected"),
-        ("Di nguoc chieu", "wrongway", "Phát hiện xe đi ngược chiều", "Wrong way driving detected"),
-    ):
-        if alert.violation_type.startswith(prefix):
-            return key, en if language == "en" else vi
-    return None, alert.violation_type
 from core.logger import get_app_logger
+from core.records import LiveAlert, ViolationRecord
+from core.voice_phrases import (
+    format_plate_for_reading,
+    format_violation_offline,
+    live_phrase,
+    translate_vehicle_type,
+    translate_violation_phrase,
+)
+from core.voice_provider import (
+    GEMINI_API_BASE,
+    SpeechProvider,
+    pcm_l16_to_wav_bytes,
+    verify_gemini_api_key,
+)
+from core.voice_settings import (
+    AI_SETTINGS_PATH,
+    DEFAULT_GOOGLE_AI_API_KEY,
+    ENV_FILE_PATH,
+    AISettings,
+    load_ai_settings,
+    save_ai_settings,
+    save_api_key_to_env,
+)
+
+# Keep the original public imports available to existing callers.
+__all__ = [
+    "ViolationNarrator",
+    "ViolationVoiceWorker",
+    "change_wav_speed",
+    "format_plate_for_reading",
+    "format_violation_offline",
+    "live_phrase",
+    "translate_vehicle_type",
+    "translate_violation_phrase",
+    "GEMINI_API_BASE",
+    "pcm_l16_to_wav_bytes",
+    "verify_gemini_api_key",
+    "AI_SETTINGS_PATH",
+    "DEFAULT_GOOGLE_AI_API_KEY",
+    "ENV_FILE_PATH",
+    "AISettings",
+    "load_ai_settings",
+    "save_ai_settings",
+    "save_api_key_to_env",
+]
 
 logger = get_app_logger("ai_narrator")
-
-DEFAULT_GOOGLE_AI_API_KEY = os.environ.get("GOOGLE_AI_API_KEY", "").strip()
-ENV_FILE_PATH = ".env"
-AI_SETTINGS_PATH = "configs/ai_settings.json"
-GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
-
-VEHICLE_VI_MAP: Dict[str, str] = {
-    "Car": "ô tô",
-    "car": "ô tô",
-    "Motorbike": "máy",
-    "motorbike": "máy",
-    "Motorcycle": "máy",
-    "motorcycle": "máy",
-    "Bus": "buýt",
-    "bus": "buýt",
-    "Truck": "tải",
-    "truck": "tải",
-}
-
-VIOLATION_VI_RULES: Tuple[Tuple[str, str], ...] = (
-    ("P.123", "vi phạm rẽ trái tại nơi có biển cấm rẽ"),
-    ("Cam re trai", "vi phạm rẽ trái tại nơi có biển cấm rẽ"),
-    ("P.106a", "đi vào đường cấm xe tải P.106a"),
-    ("Cam xe tai", "đi vào đường cấm xe tải"),
-    ("P.102", "đi vào đường cấm P.102"),
-    ("Di nguoc chieu", "đi ngược chiều"),
-    ("Qua toc do", "chạy quá tốc độ quy định"),
-    ("Vuot toc do", "chạy quá tốc độ quy định"),
-    ("Dung do", "dừng đỗ trái phép"),
-    ("Vuot den do", "vượt đèn đỏ"),
-)
-
-VEHICLE_EN_MAP: Dict[str, str] = {
-    "Car": "car",
-    "car": "car",
-    "Motorbike": "motorbike",
-    "motorbike": "motorbike",
-    "Motorcycle": "motorbike",
-    "motorcycle": "motorbike",
-    "Bus": "bus",
-    "bus": "bus",
-    "Truck": "truck",
-    "truck": "truck",
-}
-
-VIOLATION_EN_RULES: Tuple[Tuple[str, str], ...] = (
-    ("P.123", "made an illegal left turn at no-left-turn sign"),
-    ("Cam re trai", "made an illegal left turn"),
-    ("P.106a", "entered no-truck zone P.106a"),
-    ("Cam xe tai", "entered no-truck zone"),
-    ("P.102", "entered restricted road P.102"),
-    ("Di nguoc chieu", "drove the wrong way"),
-    ("Qua toc do", "exceeded the speed limit"),
-    ("Vuot toc do", "exceeded the speed limit"),
-    ("Dung do", "parked illegally"),
-    ("Vuot den do", "ran a red light"),
-)
-
-
-@dataclass
-class AISettings:
-    google_ai_api_key: str = DEFAULT_GOOGLE_AI_API_KEY
-    text_model: str = "models/gemini-3.5-flash"
-    tts_model: str = "models/gemini-2.5-flash-preview-tts"
-    tts_voice: str = "Aoede"
-    voice_enabled: bool = True
-    use_ai_text_polish: bool = True
-    use_ai_tts_audio: bool = True
-    cooldown_seconds: float = 8.0
-    ui_language: str = "vi"
-    voice_language: str = "vi"
-    speech_rate: float = 1.0
-
-
-def _read_api_key_from_env_file(env_path: str = ENV_FILE_PATH) -> str:
-    """Đọc GEMINI_API_KEY hoặc GOOGLE_AI_API_KEY từ file .env."""
-    p = Path(env_path)
-    if not p.exists():
-        return ""
-    try:
-        candidates: Dict[str, str] = {}
-        for raw_line in p.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            key_name = k.strip()
-            if key_name in ("GEMINI_API_KEY", "GOOGLE_AI_API_KEY"):
-                clean_val = v.strip().strip("\"'")
-                if clean_val and clean_val != "your_google_ai_studio_api_key_here":
-                    candidates[key_name] = clean_val
-        return candidates.get("GEMINI_API_KEY") or candidates.get("GOOGLE_AI_API_KEY") or ""
-    except Exception as exc:
-        logger.warning("Không đọc được %s (%s).", env_path, exc)
-        return ""
-
-
-def save_api_key_to_env(api_key: str, env_path: str = ENV_FILE_PATH) -> None:
-    """Lưu API Key vào file .env (thay thế GEMINI_API_KEY hoặc thêm mới, giữ nguyên dòng khác)."""
-    clean_key = (api_key or "").strip()
-    p = Path(env_path)
-    lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
-    out_lines = []
-    replaced = False
-    for raw_line in lines:
-        stripped = raw_line.strip()
-        if stripped.startswith("GEMINI_API_KEY="):
-            if not replaced:
-                out_lines.append(f"GEMINI_API_KEY={clean_key}")
-                replaced = True
-        elif stripped.startswith("GOOGLE_AI_API_KEY="):
-            continue
-        else:
-            out_lines.append(raw_line)
-    if not replaced:
-        if not out_lines:
-            out_lines.append("# Google AI Studio (Gemini) API Key — KHÔNG commit file này lên Git (đã nằm trong .gitignore)")
-        out_lines.append(f"GEMINI_API_KEY={clean_key}")
-    p.write_text("\n".join(out_lines).rstrip() + "\n", encoding="utf-8")
-    if clean_key:
-        os.environ["GEMINI_API_KEY"] = clean_key
-    else:
-        os.environ.pop("GEMINI_API_KEY", None)
-        os.environ.pop("GOOGLE_AI_API_KEY", None)
-
-
-def load_ai_settings(path: str = AI_SETTINGS_PATH, env_path: str = ENV_FILE_PATH) -> AISettings:
-    """Đọc cấu hình từ configs/ai_settings.json và lấy API Key từ .env / biến môi trường."""
-    settings = AISettings()
-    file_path = Path(path)
-    if file_path.exists():
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            if isinstance(raw, dict):
-                for key, val in raw.items():
-                    if hasattr(settings, key):
-                        setattr(settings, key, val)
-        except Exception as exc:
-            logger.warning("Không đọc được %s (%s), dùng mặc định.", path, exc)
-    else:
-        save_ai_settings(settings, path, env_path=env_path)
-
-    dot_env_key = _read_api_key_from_env_file(env_path)
-    env_key = os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("GOOGLE_AI_API_KEY", "").strip()
-    if dot_env_key:
-        settings.google_ai_api_key = dot_env_key
-    elif env_key:
-        settings.google_ai_api_key = env_key
-    elif not settings.google_ai_api_key:
-        settings.google_ai_api_key = DEFAULT_GOOGLE_AI_API_KEY
-    return settings
-
-
-def save_ai_settings(settings: AISettings, path: str = AI_SETTINGS_PATH, env_path: str = ENV_FILE_PATH) -> None:
-    """Lưu cấu hình AI xuống JSON (tách API Key sang .env để không lộ key trong file JSON)."""
-    api_key = (settings.google_ai_api_key or "").strip()
-    if api_key or Path(env_path).exists():
-        save_api_key_to_env(api_key, env_path=env_path)
-
-    payload = asdict(settings)
-    payload["google_ai_api_key"] = ""
-    file_path = Path(path)
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
-
-
-def translate_vehicle_type(vehicle_type: str, lang: str = "vi") -> str:
-    clean = (vehicle_type or "").strip()
-    if lang == "en":
-        return VEHICLE_EN_MAP.get(clean, clean.lower() or "vehicle")
-    mapped = VEHICLE_VI_MAP.get(clean, clean.lower() or "phương tiện")
-    if mapped.startswith("xe "):
-        mapped = mapped[3:].strip()
-    return mapped
-
-
-def format_plate_for_reading(plate_number: str, lang: str = "vi") -> str:
-    clean = (plate_number or "").strip()
-    if not clean or clean.upper() in {"KHÔNG ĐỌC ĐƯỢC", "KHONG DOC DUOC", "UNKNOWN", "UNREADABLE"}:
-        return "unreadable" if lang == "en" else "không đọc được"
-    return clean
-
-
-def translate_violation_phrase(record: ViolationRecord, lang: str = "vi") -> str:
-    vtype = (record.violation_type or "").strip()
-    lower = vtype.lower()
-
-    if lang == "en":
-        matched = ""
-        for token, phrase in VIOLATION_EN_RULES:
-            if token.lower() in lower:
-                matched = phrase
-                break
-        if not matched:
-            matched = f"committed violation {vtype}" if vtype else "committed a traffic violation"
-        if "speed" in matched and record.speed_kmh > 0:
-            if record.is_speed_calibrated:
-                matched = f"{matched} ({record.speed_kmh:.0f} km/h)"
-            else:
-                matched = f"{matched} (estimated {record.speed_kmh:.0f} km/h)"
-        return matched
-
-    matched = ""
-    for token, phrase in VIOLATION_VI_RULES:
-        if token.lower() in lower:
-            matched = phrase
-            break
-
-    if not matched:
-        matched = f"vi phạm {vtype}" if vtype else "vi phạm giao thông"
-
-    if "quá tốc độ" in matched and record.speed_kmh > 0:
-        if record.is_speed_calibrated:
-            matched = f"{matched} ({record.speed_kmh:.0f} km/h)"
-        else:
-            matched = f"{matched} (ước tính {record.speed_kmh:.0f} km/h)"
-    return matched
-
-
-def format_violation_offline(record: ViolationRecord, voice_language: str = "vi") -> str:
-    """
-    Tạo câu đọc chuẩn xác theo ngôn ngữ:
-      - Tiếng Việt: xe '<loại xe>' biển số <biển số> <lỗi của xe đó>
-      - Tiếng Anh : vehicle <type> license plate <plate> <violation>
-    """
-    lang = "en" if str(voice_language).lower() == "en" else "vi"
-    veh = translate_vehicle_type(record.vehicle_type, lang)
-    plate = format_plate_for_reading(record.plate_number, lang)
-    err = translate_violation_phrase(record, lang)
-    if lang == "en":
-        return f"vehicle {veh} license plate {plate} {err}".strip()
-    return f"xe {veh} biển số {plate} {err}".strip()
 
 
 def change_wav_speed(wav_bytes: bytes, speed: float) -> bytes:
@@ -345,236 +127,8 @@ def change_wav_speed(wav_bytes: bytes, speed: float) -> bytes:
         return wav_bytes
 
 
-def pcm_l16_to_wav_bytes(pcm_bytes: bytes, mime_type: str) -> bytes:
-    """Đóng gói audio/L16 PCM từ Gemini TTS thành bytes WAV chuẩn để phát qua WinMM."""
-    if mime_type and "wav" in mime_type.lower() and pcm_bytes[:4] == b"RIFF":
-        return pcm_bytes
-
-    rate = 24000
-    match = re.search(r"rate=(\d+)", mime_type or "")
-    if match:
-        try:
-            rate = int(match.group(1))
-        except ValueError:
-            rate = 24000
-
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)  # 16-bit signed linear PCM
-        wf.setframerate(rate)
-        wf.writeframes(pcm_bytes)
-    return buf.getvalue()
-
-
-class ViolationNarrator:
-    """Client gọi Google AI Studio (Gemini) tạo câu đọc lỗi & giọng đọc TTS."""
-
-    def __init__(self, settings: Optional[AISettings] = None, timeout_sec: float = 12.0):
-        self.settings = settings or load_ai_settings()
-        self.timeout_sec = float(timeout_sec)
-        self._text_429_until: float = 0.0
-        self._tts_429_until: float = 0.0
-
-    def _headers(self) -> Dict[str, str]:
-        return {
-            "x-goog-api-key": self.settings.google_ai_api_key.strip(),
-            "Content-Type": "application/json",
-        }
-
-    def _normalize_model_path(self, model_name: str) -> str:
-        clean = (model_name or "").strip()
-        if not clean.startswith("models/"):
-            clean = f"models/{clean}"
-        return clean
-
-    def generate_sentence(self, record: ViolationRecord) -> Tuple[str, str]:
-        """
-        Trả về (câu đọc theo đúng ngôn ngữ & mẫu chuẩn, nguồn 'gemini' hoặc 'offline').
-        """
-        lang = "en" if str(self.settings.voice_language).lower() == "en" else "vi"
-        fallback = format_violation_offline(record, voice_language=lang)
-        if (
-            not self.settings.use_ai_text_polish
-            or not self.settings.google_ai_api_key.strip()
-            or time.monotonic() < self._text_429_until
-        ):
-            return fallback, "offline"
-
-        veh = translate_vehicle_type(record.vehicle_type, lang)
-        plate = format_plate_for_reading(record.plate_number, lang)
-        err = translate_violation_phrase(record, lang)
-
-        if lang == "en":
-            prompt = (
-                "Write EXACTLY 1 short English sentence following the template: "
-                "vehicle <type> license plate <plate> <violation>. "
-                f"Data: vehicle='{veh}', plate='{plate}', "
-                f"violation='{record.violation_type}', detail='{record.trigger_reason or err}'. "
-                "No markdown, no quotes, must start with 'vehicle '."
-            )
-        else:
-            prompt = (
-                "Viết ĐÚNG 1 câu tiếng Việt theo mẫu: xe <loại xe> biển số <biển số> <lỗi của xe đó>. "
-                f"Dữ liệu: loại xe='{veh}', biển số='{plate}', "
-                f"vi phạm='{record.violation_type}', chi tiết='{record.trigger_reason or err}'. "
-                "Không markdown, không dấu ngoặc kép, bắt đầu bằng 'xe '."
-            )
-
-        model_path = self._normalize_model_path(self.settings.text_model)
-        url = f"{GEMINI_API_BASE}/{model_path}:generateContent"
-        payload: Dict[str, Any] = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.1,
-                "maxOutputTokens": 256,
-                "thinkingConfig": {"thinkingBudget": 0},
-            },
-        }
-        try:
-            resp = requests.post(url, headers=self._headers(), json=payload, timeout=self.timeout_sec)
-            if resp.status_code != 200:
-                if resp.status_code == 429:
-                    self._text_429_until = time.monotonic() + 120.0
-                    logger.warning("Gemini text hết hạn mức (HTTP 429), tạm chuyển chuẩn hóa cục bộ 120s.")
-                else:
-                    logger.warning("Gemini text HTTP %s: %s", resp.status_code, resp.text[:180])
-                return fallback, "offline"
-
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
-                return fallback, "offline"
-            parts = (candidates[0].get("content") or {}).get("parts") or []
-            text = " ".join(str(p.get("text", "")).strip() for p in parts if p.get("text")).strip()
-            text = re.sub(r"[*_`\"'\r\n]+", " ", text)
-            text = re.sub(r"\s+", " ", text).strip()
-
-            lower = text.lower()
-            if lang == "en":
-                plate_ok = (plate == "unreadable" and "unreadable" in lower) or (plate.lower() in lower)
-                if lower.startswith("vehicle ") and "license plate" in lower and plate_ok:
-                    return text, "gemini"
-            else:
-                plate_ok = (plate == "không đọc được" and "không đọc được" in lower) or (plate.lower() in lower)
-                if lower.startswith("xe ") and "biển số" in lower and plate_ok:
-                    return text, "gemini"
-
-            logger.info("Câu Gemini trả về lệch mẫu ('%s'), dùng bản chuẩn hóa offline.", text)
-            return fallback, "offline"
-        except Exception as exc:
-            logger.warning("Lỗi gọi Gemini text (%s), fallback offline.", exc)
-            return fallback, "offline"
-
-    def synthesize_wav(self, sentence: str) -> Optional[bytes]:
-        """Gọi Gemini TTS để sinh bytes WAV giọng đọc cho câu vi phạm (có cache đĩa tối đa 50 file)."""
-        if (
-            not self.settings.use_ai_tts_audio
-            or not self.settings.google_ai_api_key.strip()
-            or time.monotonic() < self._tts_429_until
-        ):
-            return None
-
-        lang = "en" if str(self.settings.voice_language).lower() == "en" else "vi"
-        cache_dir = Path("configs/tts_cache")
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_key = hashlib.sha256(f"{self.settings.tts_voice}:{lang}:{sentence}".encode("utf-8")).hexdigest()[:20]
-        cache_file = cache_dir / f"{cache_key}.wav"
-        if cache_file.exists():
-            try:
-                return cache_file.read_bytes()
-            except OSError:
-                pass
-
-        model_path = self._normalize_model_path(self.settings.tts_model)
-        url = f"{GEMINI_API_BASE}/{model_path}:generateContent"
-        if lang == "en":
-            tts_prompt = f"Read this traffic alert clearly in English: {sentence}"
-        else:
-            tts_prompt = f"Đọc rõ ràng bằng tiếng Việt thông báo sau: {sentence}"
-        payload = {
-            "contents": [{"parts": [{"text": tts_prompt}]}],
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "speechConfig": {
-                    "voiceConfig": {
-                        "prebuiltVoiceConfig": {"voiceName": self.settings.tts_voice or "Aoede"}
-                    }
-                },
-            },
-        }
-        try:
-            resp = requests.post(url, headers=self._headers(), json=payload, timeout=max(self.timeout_sec, 18.0))
-            if resp.status_code != 200:
-                if resp.status_code == 429:
-                    self._tts_429_until = time.monotonic() + 120.0
-                    logger.warning("Gemini TTS hết hạn mức (HTTP 429), chuyển sang giọng Google TTS tiếng %s.", lang.upper())
-                else:
-                    logger.warning("Gemini TTS HTTP %s: %s", resp.status_code, resp.text[:180])
-                return None
-
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
-                return None
-            parts = (candidates[0].get("content") or {}).get("parts") or []
-            for part in parts:
-                inline = part.get("inlineData") or {}
-                b64 = inline.get("data")
-                if b64:
-                    raw = base64.b64decode(b64)
-                    mime = inline.get("mimeType", "audio/L16;codec=pcm;rate=24000")
-                    wav_data = pcm_l16_to_wav_bytes(raw, mime)
-                    try:
-                        cache_file.write_bytes(wav_data)
-                        cached_files = sorted(cache_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime)
-                        for stale in cached_files[:-50]:
-                            stale.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    return wav_data
-            return None
-        except Exception as exc:
-            logger.warning("Lỗi gọi Gemini TTS (%s), fallback Google TTS.", exc)
-            return None
-
-    def synthesize_google_translate_mp3(self, sentence: str) -> Optional[bytes]:
-        """
-        Fallback giọng đọc chuẩn tiếng Việt (tl=vi) hoặc tiếng Anh (tl=en) qua Google Translate TTS,
-        tránh tình trạng Windows không có giọng vi-VN đọc nhầm thành giọng tiếng Anh.
-        """
-        lang = "en" if str(self.settings.voice_language).lower() == "en" else "vi"
-        cache_dir = Path("configs/tts_cache")
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_key = hashlib.sha256(f"gtrans:{lang}:{sentence}".encode("utf-8")).hexdigest()[:20]
-        cache_file = cache_dir / f"{cache_key}.mp3"
-        if cache_file.exists():
-            try:
-                return cache_file.read_bytes()
-            except OSError:
-                pass
-
-        try:
-            resp = requests.get(
-                "https://translate.google.com/translate_tts",
-                params={"ie": "UTF-8", "q": sentence[:200], "tl": lang, "client": "tw-ob"},
-                headers={"User-Agent": "Mozilla/5.0"},
-                timeout=8.0,
-            )
-            if resp.status_code == 200 and len(resp.content) > 512:
-                try:
-                    cache_file.write_bytes(resp.content)
-                    cached_mp3 = sorted(cache_dir.glob("*.mp3"), key=lambda p: p.stat().st_mtime)
-                    for stale in cached_mp3[:-50]:
-                        stale.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                return resp.content
-            logger.warning("Google Translate TTS HTTP %s", resp.status_code)
-            return None
-        except Exception as exc:
-            logger.warning("Không gọi được Google Translate TTS (%s).", exc)
-            return None
+class ViolationNarrator(SpeechProvider):
+    """Synthesize and play violation announcements on Windows."""
 
     @staticmethod
     def _play_winmm(data: bytes, cancelled: Event, speech_rate: float = 1.0, wav=False) -> bool:
@@ -686,53 +240,6 @@ class ViolationNarrator:
         except Exception as exc:
             logger.warning("Fallback Windows SAPI thất bại: %s", exc)
             return "text_only"
-
-
-def verify_gemini_api_key(api_key: str, lang: str = "vi", timeout_sec: float = 6.0) -> Tuple[bool, str]:
-    """
-    Kiểm tra nhanh Google AI Studio API Key bằng endpoint /models?pageSize=1
-    (không tiêu tốn token sinh văn bản/TTS).
-    Trả về (is_valid, status_message).
-    """
-    clean = (api_key or "").strip()
-    is_en = str(lang).lower() == "en"
-    if not clean:
-        return False, (
-            "Please enter a Google AI Studio API Key first."
-            if is_en
-            else "Vui lòng nhập Google AI Studio API Key trước khi kiểm tra."
-        )
-    try:
-        resp = requests.get(
-            f"{GEMINI_API_BASE}/models?pageSize=1",
-            headers={"x-goog-api-key": clean},
-            timeout=timeout_sec,
-        )
-        if resp.status_code == 200:
-            return True, (
-                "✅ API Key is valid and connected to Google AI Studio!"
-                if is_en
-                else "✅ API Key hợp lệ! Đã kết nối thành công Google AI Studio."
-            )
-        if resp.status_code == 429:
-            return True, (
-                "⚠️ API Key is valid but quota exceeded (HTTP 429) — fallback voice stays active."
-                if is_en
-                else "⚠️ API Key hợp lệ nhưng đang hết hạn mức (HTTP 429) — hệ thống tự dùng giọng dự phòng."
-            )
-        if resp.status_code in (400, 401, 403):
-            return False, (
-                f"❌ Invalid or unauthorized API Key (HTTP {resp.status_code})."
-                if is_en
-                else f"❌ API Key không hợp lệ hoặc bị từ chối (HTTP {resp.status_code})."
-            )
-        return False, f"⚠️ HTTP {resp.status_code}: {resp.text[:100]}"
-    except Exception as exc:
-        return False, (
-            f"❌ Connection failed: {exc}"
-            if is_en
-            else f"❌ Lỗi kết nối Google AI Studio: {exc}"
-        )
 
 
 class ViolationVoiceWorker(QThread):

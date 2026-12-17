@@ -163,12 +163,12 @@
     "video_path": "videos/cam3_violation.mp4",
     "counting_line": [
       [
-        260,
+        262,
         355
       ],
       [
-        835,
-        355
+        58,
+        346
       ]
     ],
     "roi_polygon": [
