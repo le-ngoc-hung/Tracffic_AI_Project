@@ -1,0 +1,19 @@
+{
+  "settings_version": "0.0.8",
+  "datasets_dir": "E:\\ChuyenDe4\\datasets",
+  "weights_dir": "E:\\ChuyenDe4\\toolshop-practice\\weights",
+  "runs_dir": "E:\\ChuyenDe4\\toolshop-practice\\runs",
+  "uuid": "ad63549e5fc90bd24b2ceca4938c5b44d53a93a78ee212540804ef5630c89694",
+  "sync": true,
+  "api_key": "",
+  "openai_api_key": "",
+  "clearml": true,
+  "comet": true,
+  "dvc": true,
+  "mlflow": true,
+  "raytune": true,
+  "tensorboard": false,
+  "wandb": false,
+  "vscode_msg": true,
+  "openvino_msg": true
+}
